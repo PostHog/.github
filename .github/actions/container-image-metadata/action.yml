@@ -438,11 +438,13 @@ runs:
         sanitize_key() {
           local LC_ALL=C.UTF-8
           local value="${1//[$'\001'-$'\037'$'\177']/ }"
-          while [[ "$value" == *'::'* ]]; do
-            value="${value//'::'/': :'}"
+          local colons='::' broken_colons=': :'
+          local legacy='##[' broken_legacy='# #['
+          while [[ "$value" == *"$colons"* ]]; do
+            value="${value//"$colons"/$broken_colons}"
           done
-          while [[ "$value" == *'##['* ]]; do
-            value="${value//'##['/'# #['}"
+          while [[ "$value" == *"$legacy"* ]]; do
+            value="${value//"$legacy"/$broken_legacy}"
           done
           if [[ "$value" =~ ^[[:space:]]*$ ]]; then
             value="(empty)"
@@ -491,7 +493,6 @@ runs:
           [inputs] |
           if length != 1 or (.[0] | type != "object") then "not-object"
           elif (.[0] | length == 0) then "empty"
-          elif (.[0] | all(.[]; type == "string") | not) then "non-string"
           else "ok"
           end
         ' <<<"$digests_map" 2>/dev/null)" || map_status=$?
@@ -501,48 +502,38 @@ runs:
           skip_publication "ordered-release-digests must be a valid JSON object"
         elif [ "$map_check" = "empty" ]; then
           skip_publication "ordered-release-digests must contain at least one entry"
-        elif [ "$map_check" = "non-string" ]; then
-          skip_publication "ordered-release-digests values must all be strings"
-        elif [ "$map_check" != "ok" ]; then
-          skip_publication "ordered-release-digests must be a valid JSON object"
         fi
 
         if ! ordered_tag_is_valid; then
           skip_publication "the ordered tag and source revision must be present, valid, and revision-matched"
         fi
 
-        out_repos=()
-        out_digests=()
-        out_errors=()
-        while IFS= read -r -d '' raw_key && IFS= read -r -d '' raw_digest; do
-          if ! validate_repository "$raw_key"; then
-            out_repos+=("$(sanitize_key "$raw_key")")
-            out_digests+=("")
-            out_errors+=("invalid-repository")
-          elif ! digest_is_valid "$raw_digest"; then
-            out_repos+=("$validated_repository")
-            out_digests+=("")
-            out_errors+=("invalid-digest")
-          else
-            out_repos+=("$validated_repository")
-            out_digests+=("$raw_digest")
-            out_errors+=("")
-          fi
-        done < <(jq -j '
+        val_tmp="$(mktemp -d "$RUNNER_TEMP/ordered-image-validation.XXXXXX")"
+        trap 'rm -rf "$val_tmp"' EXIT
+
+        if ! jq -j '
           to_entries[] |
           (.key | gsub("\u0000"; "\\u0000")), "\u0000",
-          (.value | gsub("\u0000"; "\\u0000")), "\u0000"
-        ' <<<"$digests_map")
-        wait "$!"
+          (if (.value | type) == "string" then (.value | gsub("\u0000"; "\\u0000")) else "" end), "\u0000"
+        ' <<<"$digests_map" > "$val_tmp/entries.nul"; then
+          skip_publication "ordered-release-digests could not be parsed"
+        fi
 
-        entries_json="$(
-          for i in "${!out_repos[@]}"; do
-            printf '%s\0%s\0%s\0' "${out_repos[$i]}" "${out_digests[$i]}" "${out_errors[$i]}"
-          done | jq -R -s -c '
-            split("\u0000") |
-            [range(0; length - 1; 3) as $i | {repository: .[$i], digest: .[$i + 1], error: .[$i + 2]}]
-          '
-        )"
+        while IFS= read -r -d '' raw_key && IFS= read -r -d '' raw_digest; do
+          if ! validate_repository "$raw_key"; then
+            printf '%s\0%s\0%s\0' "$(sanitize_key "$raw_key")" "" "invalid-repository"
+          elif ! digest_is_valid "$raw_digest"; then
+            printf '%s\0%s\0%s\0' "$validated_repository" "" "invalid-digest"
+          else
+            printf '%s\0%s\0%s\0' "$validated_repository" "$raw_digest" ""
+          fi
+        done < "$val_tmp/entries.nul" > "$val_tmp/validated.nul"
+        if ! entries_json="$(jq -R -s -c '
+          split("\u0000") |
+          [range(0; length - 1; 3) as $i | {repository: .[$i], digest: .[$i + 1], error: .[$i + 2]}]
+        ' < "$val_tmp/validated.nul")"; then
+          skip_publication "ordered-release-digests could not be parsed"
+        fi
         printf 'entries=%s\n' "$entries_json" >> "$GITHUB_OUTPUT"
 
     - name: Publish and reconcile ordered release tag
@@ -571,14 +562,52 @@ runs:
           [ "$status" -eq 137 ]
         }
 
-        if ! timeout_is_usable; then
-          printf '%s\n' '::error title=Ordered image alias read-back unavailable::A timeout with --kill-after is required for bounded ordered image alias publication and read-back' >&2
-          printf 'result=unknown\n' >> "$GITHUB_OUTPUT"
-          exit 0
+        ordered_tag="$ORDERED_RELEASE_TAG"
+        entry_repos=()
+        entry_digests=()
+        entry_errors=()
+        is_map=0
+        outcomes_file=""
+        client_output=""
+
+        if [ -n "${ORDERED_RELEASE_ENTRIES:-}" ]; then
+          is_map=1
+          client_output="$(mktemp -d "$RUNNER_TEMP/ordered-image-alias.XXXXXX")"
+          trap 'rm -rf "$client_output"' EXIT
+          outcomes_file="$(mktemp "$RUNNER_TEMP/ordered-image-outcomes.XXXXXX")"
+          printf 'outcomes-file=%s\n' "$outcomes_file" >> "$GITHUB_OUTPUT"
+
+          jq -j '
+            .[] |
+            (.repository | gsub("\u0000"; "\\u0000")), "\u0000",
+            (.digest | gsub("\u0000"; "\\u0000")), "\u0000",
+            (.error | gsub("\u0000"; "\\u0000")), "\u0000"
+          ' <<<"$ORDERED_RELEASE_ENTRIES" > "$client_output/entries.nul"
+          while IFS= read -r -d '' e_repo && IFS= read -r -d '' e_digest && IFS= read -r -d '' e_error; do
+            entry_repos+=("$e_repo")
+            entry_digests+=("$e_digest")
+            entry_errors+=("$e_error")
+          done < "$client_output/entries.nul"
+        else
+          entry_repos=("$ORDERED_RELEASE_IMAGE")
+          entry_digests=("$ORDERED_RELEASE_DIGEST")
+          entry_errors=("")
         fi
 
-        client_output="$(mktemp -d "$RUNNER_TEMP/ordered-image-alias.XXXXXX")"
-        trap 'rm -rf "$client_output"' EXIT
+        timeout_usable=1
+        if ! timeout_is_usable; then
+          printf '%s\n' '::error title=Ordered image alias read-back unavailable::A timeout with --kill-after is required for bounded ordered image alias publication and read-back' >&2
+          if [ "$is_map" -eq 0 ]; then
+            printf 'result=unknown\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          timeout_usable=0
+        fi
+
+        if [ "$is_map" -eq 0 ]; then
+          client_output="$(mktemp -d "$RUNNER_TEMP/ordered-image-alias.XXXXXX")"
+          trap 'rm -rf "$client_output"' EXIT
+        fi
 
         # Keep the 20s read-back and 35s publication bounds, the two attempts and the 5s pause in sync with the publish-ordered-release-tag latency budget above.
         inspect_digest() {
@@ -626,49 +655,38 @@ runs:
           fi
         }
 
-        ordered_tag="$ORDERED_RELEASE_TAG"
-        entry_repos=()
-        entry_digests=()
-        entry_errors=()
-        is_map=0
-
-        if [ -n "${ORDERED_RELEASE_ENTRIES:-}" ]; then
-          is_map=1
-          while IFS= read -r -d '' e_repo && IFS= read -r -d '' e_digest && IFS= read -r -d '' e_error; do
-            entry_repos+=("$e_repo")
-            entry_digests+=("$e_digest")
-            entry_errors+=("$e_error")
-          done < <(jq -j '
-            .[] |
-            (.repository | gsub("\u0000"; "\\u0000")), "\u0000",
-            (.digest | gsub("\u0000"; "\\u0000")), "\u0000",
-            (.error | gsub("\u0000"; "\\u0000")), "\u0000"
-          ' <<<"$ORDERED_RELEASE_ENTRIES")
-          wait "$!"
-        else
-          entry_repos=("$ORDERED_RELEASE_IMAGE")
-          entry_digests=("$ORDERED_RELEASE_DIGEST")
-          entry_errors=("")
-        fi
-
         first_unconfirmed=""
         failed_repos=()
         failed_results=()
 
-        for idx in "${!entry_repos[@]}"; do
+        record_map_outcome() {
+          local r_idx="$1"
+          local r_result="$2"
+          printf '%s\t%s\n' "$r_idx" "$r_result" >> "$outcomes_file"
+          if [ "$r_result" != present-at-expected-digest ]; then
+            if [ -z "$first_unconfirmed" ]; then
+              first_unconfirmed="$r_result"
+            fi
+            failed_repos+=("${entry_repos[$r_idx]}")
+            failed_results+=("$r_result")
+          fi
+        }
+
+        for ((idx = 0; idx < ${#entry_repos[@]}; idx++)); do
           repository="${entry_repos[$idx]}"
           expected_digest="${entry_digests[$idx]}"
           entry_error="${entry_errors[$idx]}"
           rm -f "$client_output/read" "$client_output/failed-read" "$client_output/failed-read-status" "$client_output/write"
 
           if [ -n "$entry_error" ]; then
-            result="$entry_error"
-            printf 'Entry %s (%s): skipped publication (%s)\n' "$((idx + 1))" "$repository" "$result"
-            if [ -z "$first_unconfirmed" ]; then
-              first_unconfirmed="$result"
-            fi
-            failed_repos+=("$repository")
-            failed_results+=("$result")
+            record_map_outcome "$idx" "$entry_error"
+            printf 'Entry %s (%s): skipped publication (%s)\n' "$((idx + 1))" "$repository" "$entry_error"
+            continue
+          fi
+
+          if [ "$timeout_usable" -eq 0 ]; then
+            record_map_outcome "$idx" unknown
+            printf 'Entry %s (%s): skipped publication (unknown)\n' "$((idx + 1))" "$repository"
             continue
           fi
 
@@ -700,18 +718,15 @@ runs:
           done
 
           if [ "$is_map" -eq 1 ]; then
+            record_map_outcome "$idx" "$result"
             printf 'Entry %s (%s): result %s from attempt %s\n' "$((idx + 1))" "$repository" "$result" "$attempt"
           else
+            printf 'result=%s\n' "$result" >> "$GITHUB_OUTPUT"
             printf 'Ordered image alias result %s from attempt %s\n' "$result" "$attempt"
           fi
 
           # Registry client output is untrusted: stop-commands with a random marker keeps it from issuing workflow commands.
           if [ "$result" != present-at-expected-digest ]; then
-            if [ -z "$first_unconfirmed" ]; then
-              first_unconfirmed="$result"
-            fi
-            failed_repos+=("$repository")
-            failed_results+=("$result")
             marker="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
             {
               printf '::stop-commands::%s\n' "$marker"
@@ -727,34 +742,25 @@ runs:
           fi
         done
 
-        overall_result="${first_unconfirmed:-present-at-expected-digest}"
-        printf 'result=%s\n' "$overall_result" >> "$GITHUB_OUTPUT"
-
         if [ "$is_map" -eq 1 ]; then
+          overall_result="${first_unconfirmed:-present-at-expected-digest}"
+          printf 'result=%s\n' "$overall_result" >> "$GITHUB_OUTPUT"
           total_count="${#entry_repos[@]}"
           failed_count="${#failed_repos[@]}"
+          confirmed_count=$((total_count - failed_count))
           entry_noun="entries"
           if [ "$total_count" -eq 1 ]; then
             entry_noun="entry"
           fi
           if [ "$failed_count" -eq 0 ]; then
             printf 'Ordered image alias result %s (all %s %s confirmed)\n' "$overall_result" "$total_count" "$entry_noun"
-            failures_json="[]"
           else
-            printf 'Ordered image alias result %s (%s of %s %s not confirmed)\n' "$overall_result" "$failed_count" "$total_count" "$entry_noun"
-            for i in "${!failed_repos[@]}"; do
+            printf 'Ordered image alias result %s (%s of %s %s confirmed, %s not confirmed)\n' \
+              "$overall_result" "$confirmed_count" "$total_count" "$entry_noun" "$failed_count"
+            for ((i = 0; i < ${#failed_repos[@]}; i++)); do
               printf '  - %s: %s\n' "${failed_repos[$i]}" "${failed_results[$i]}"
             done
-            failures_json="$(
-              for i in "${!failed_repos[@]}"; do
-                printf '%s\0%s\0' "${failed_repos[$i]}" "${failed_results[$i]}"
-              done | jq -R -s -c '
-                split("\u0000") |
-                [range(0; length - 1; 2) as $i | {repository: .[$i], result: .[$i + 1]}]
-              '
-            )"
           fi
-          printf 'total=%s\nfailures=%s\n' "$total_count" "$failures_json" >> "$GITHUB_OUTPUT"
         fi
 
     # The last step of the publish phase and the only one that fails it. It
@@ -771,8 +777,8 @@ runs:
         ORDERED_RELEASE_SKIP_REASON: ${{ steps.ordered-release-validation.outputs.reason }}
         ORDERED_RELEASE_IMAGE: ${{ inputs.images }}
         ORDERED_RELEASE_DIGESTS: ${{ inputs.ordered-release-digests }}
-        ORDERED_RELEASE_FAILURES: ${{ steps.ordered-release-publication.outputs.failures }}
-        ORDERED_RELEASE_TOTAL: ${{ steps.ordered-release-publication.outputs.total }}
+        ORDERED_RELEASE_ENTRIES: ${{ steps.ordered-release-validation.outputs.entries }}
+        ORDERED_RELEASE_OUTCOMES_FILE: ${{ steps.ordered-release-publication.outputs.outcomes-file }}
         ORDERED_RELEASE_TAG: ${{ inputs.ordered-release-tag }}
         ALERT_SLACK_BOT_TOKEN: ${{ inputs.alert-slack-bot-token }}
         ALERT_SLACK_CHANNEL: ${{ inputs.alert-slack-channel }}
@@ -784,15 +790,18 @@ runs:
         declare +x alert_token="${ALERT_SLACK_BOT_TOKEN:-}"
         unset ALERT_SLACK_BOT_TOKEN
         declare +x map_input="${ORDERED_RELEASE_DIGESTS:-}"
-        declare +x failures_json="${ORDERED_RELEASE_FAILURES:-}"
-        declare +x total_entries="${ORDERED_RELEASE_TOTAL:-}"
-        unset ORDERED_RELEASE_DIGESTS ORDERED_RELEASE_FAILURES ORDERED_RELEASE_TOTAL
+        declare +x entries_json="${ORDERED_RELEASE_ENTRIES:-}"
+        declare +x outcomes_file="${ORDERED_RELEASE_OUTCOMES_FILE:-}"
+        unset ORDERED_RELEASE_DIGESTS ORDERED_RELEASE_ENTRIES ORDERED_RELEASE_OUTCOMES_FILE
         is_map=0
         if [ -n "$map_input" ]; then
           is_map=1
           unset ORDERED_RELEASE_IMAGE
         fi
         unset map_input
+
+        check_tmp=""
+        trap '[ -n "$check_tmp" ] && rm -rf "$check_tmp"; if [ -n "$outcomes_file" ] && [ -n "${RUNNER_TEMP:-}" ] && [[ "$outcomes_file" == "$RUNNER_TEMP/"* ]] && [ -f "$outcomes_file" ]; then rm -f "$outcomes_file"; fi' EXIT
 
         if [ -n "$alert_token" ]; then
           printf '%s\n' 'An alert token was supplied'
@@ -804,26 +813,23 @@ runs:
         uncertain="The alias could not be verified at the expected digest, so whether Kargo creates Freight for this build is uncertain"
         rerun_job="Re-running the failed job retries"
         no_rerun="A re-run cannot clear it"
+        mixed_mismatch_retry="A re-run cannot clear integrity-mismatch, while re-running the failed job retries absent and unknown entries"
 
-        # Any unknown or integrity-mismatch makes the Freight outcome uncertain,
-        # and any integrity-mismatch means a re-run cannot clear the failure.
-        classify_sentences() {
-          consequence="$no_freight"
-          retry="$rerun_job"
-          local r
+        classify_map_retry() {
+          local has_mismatch=0 has_retryable=0 r
           for r in "$@"; do
             case "$r" in
-              integrity-mismatch)
-                consequence="$uncertain"
-                retry="$no_rerun"
-                ;;
-              absent|invalid-repository|invalid-digest)
-                ;;
-              *)
-                consequence="$uncertain"
-                ;;
+              integrity-mismatch) has_mismatch=1 ;;
+              absent|unknown) has_retryable=1 ;;
             esac
           done
+          if [ "$has_mismatch" -eq 1 ] && [ "$has_retryable" -eq 1 ]; then
+            retry="$mixed_mismatch_retry"
+          elif [ "$has_mismatch" -eq 1 ]; then
+            retry="$no_rerun"
+          else
+            retry="$rerun_job"
+          fi
         }
 
         escape_annotation() {
@@ -833,91 +839,154 @@ runs:
           printf '%s' "$value"
         }
 
-        jq_slack_escape='def slack_escape: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");'
-
-        has_failures=0
+        consequence=""
+        retry=""
+        has_entries_report=0
         annotation_summary=""
         slack_result_line=""
         slack_entries_raw=""
-        results_joined=""
 
         if [ -n "${ORDERED_RELEASE_SKIP_REASON:-}" ]; then
           status="$ORDERED_RELEASE_SKIP_REASON"
-          consequence="$no_freight"
+          if [ "$is_map" -eq 0 ]; then
+            consequence="$no_freight"
+          fi
           retry="$rerun_job"
+        elif [ "$is_map" -eq 0 ]; then
+          status="${ORDERED_RELEASE_RESULT:-unknown}"
+          case "$status" in
+            present-at-expected-digest)
+              printf '%s\n' '::notice title=Ordered image alias present::Registry read-back confirmed the expected build digest'
+              exit 0
+              ;;
+            absent)
+              consequence="$no_freight"
+              retry="$rerun_job"
+              ;;
+            integrity-mismatch)
+              consequence="$uncertain"
+              retry="$no_rerun"
+              ;;
+            *)
+              consequence="$uncertain"
+              retry="$rerun_job"
+              ;;
+          esac
         else
           status="${ORDERED_RELEASE_RESULT:-unknown}"
-          if [ "$status" = present-at-expected-digest ]; then
-            printf '%s\n' '::notice title=Ordered image alias present::Registry read-back confirmed the expected build digest'
-            exit 0
-          fi
-          if [ "$is_map" -eq 1 ] && [ -n "$failures_json" ] && [ -n "$total_entries" ]; then
+          if [ -n "$entries_json" ]; then
             format_status=0
-            # Bound listed entries to a contiguous prefix of at most 20 and 2,400 post-escape
-            # chars so the full Slack message stays under Slack's 4,000-character advised limit.
-            {
-              IFS= read -r -d '' results_joined &&
-                IFS= read -r -d '' annotation_summary &&
-                IFS= read -r -d '' slack_result_line &&
-                IFS= read -r -d '' slack_entries_raw
-            } < <(TOTAL="$total_entries" FIRST="$status" jq -j "${jq_slack_escape}"'
-              def cap_key: if length > 160 then .[0:157] + "..." else . end;
-              def bound_lines(fmt; sep; max_count; max_chars; measure_escaped):
-                reduce .[] as $e (
-                  {items: [], chars: 0, omitted: 0};
-                  ($e | fmt) as $s |
-                  (if measure_escaped then ($s | slack_escape | length) else ($s | length) end) as $slen |
-                  ((if (.items | length) > 0 then (sep | length) else 0 end) + $slen) as $add |
-                  if .omitted == 0 and (.items | length) < max_count and (.chars + $add) <= max_chars then
-                    .items += [$s] | .chars += $add
-                  else
-                    .omitted += 1
-                  end
-                );
-              length as $failed |
-              (if env.TOTAL == "1" then "entry" else "entries" end) as $noun |
-              bound_lines("\(.repository | cap_key) (\(.result))"; ", "; 20; 2400; false) as $ann |
-              bound_lines("- \(.repository | cap_key): \(.result)"; "\n"; 20; 2400; true) as $slk |
-              ([.[].result] | unique | join(" ")),
-              "\u0000",
-              (
-                "\($failed) of \(env.TOTAL) \($noun) not confirmed: " +
-                ($ann.items | join(", ")) +
-                (if $ann.omitted > 0 then ", and \($ann.omitted) more (see the workflow run log)" else "" end)
-              ),
-              "\u0000",
-              "\($failed) of \(env.TOTAL) \($noun) not confirmed (first: \(env.FIRST))",
-              "\u0000",
-              (
-                "Unconfirmed entries:\n" +
-                ($slk.items | join("\n")) +
-                (if $slk.omitted > 0 then
-                  "\n... and \($slk.omitted) more unconfirmed " +
-                  (if $slk.omitted == 1 then "entry" else "entries" end) +
-                  " (see the workflow run log)"
-                else "" end)
-              ),
-              "\u0000"
-            ' <<<"$failures_json" 2>/dev/null) || format_status=$?
+            failed_count=""
+            results_joined=""
+            check_tmp="$(mktemp -d "$RUNNER_TEMP/ordered-image-check.XXXXXX" 2>/dev/null)" || format_status=1
             if [ "$format_status" -eq 0 ]; then
-              wait "$!" || format_status=$?
+              printf '%s' "$entries_json" > "$check_tmp/entries.json"
+              if [ -n "$outcomes_file" ] && [ -r "$outcomes_file" ]; then
+                cat "$outcomes_file" > "$check_tmp/outcomes.tsv"
+              else
+                : > "$check_tmp/outcomes.tsv"
+              fi
+              jq -R -s -j --slurpfile entries_wrap "$check_tmp/entries.json" '
+                (
+                  split("\n")[:-1]
+                  | map(
+                      split("\t")
+                      | select(
+                          length == 2
+                          and (.[0] | test("^[0-9]+$"))
+                          and (.[1] | IN(
+                            "present-at-expected-digest",
+                            "absent",
+                            "unknown",
+                            "integrity-mismatch",
+                            "invalid-repository",
+                            "invalid-digest"
+                          ))
+                        )
+                    )
+                  | reduce .[] as $p ({}; .[$p[0]] = $p[1])
+                ) as $outcomes |
+                ($entries_wrap[0]) as $entries |
+                if ($entries | type) != "array" or ($entries | length) == 0 then error("empty entries") else . end |
+                ($entries | length) as $total |
+                (
+                  [range(0; $total) as $i |
+                    $entries[$i] as $e |
+                    (if $e.error != "" then $e.error else ($outcomes[$i | tostring] // "unknown") end) as $res |
+                    {repository: $e.repository, result: $res}
+                  ]
+                ) as $resolved |
+                ($resolved | map(select(.result == "present-at-expected-digest")) | length) as $confirmed |
+                ($resolved | map(select(.result != "present-at-expected-digest"))) as $unconfirmed |
+                ($unconfirmed | length) as $failed |
+                (if $total == 1 then "entry" else "entries" end) as $noun |
+                ($unconfirmed[0:20]) as $shown |
+                ($failed - ($shown | length)) as $omitted |
+                ($failed | tostring), "\u0000",
+                ([$unconfirmed[].result] | unique | join(" ")), "\u0000",
+                (
+                  if $failed == 0 then ""
+                  else
+                    "\($confirmed) of \($total) \($noun) confirmed, \($failed) not confirmed: " +
+                    ($shown | map("\(.repository) (\(.result))") | join(", ")) +
+                    (if $omitted > 0 then ", and \($omitted) more (the workflow run log has all of them)" else "" end)
+                  end
+                ), "\u0000",
+                (
+                  if $failed == 0 then ""
+                  else "\($confirmed) of \($total) \($noun) confirmed, \($failed) not confirmed (first: \($unconfirmed[0].result))"
+                  end
+                ), "\u0000",
+                (
+                  if $failed == 0 then ""
+                  else
+                    "Unconfirmed entries:\n" +
+                    ($shown | map("- \(.repository): \(.result)") | join("\n")) +
+                    (if $omitted > 0 then
+                      "\n... and \($omitted) more unconfirmed " +
+                      (if $omitted == 1 then "entry" else "entries" end) +
+                      " (the workflow run log has all of them)"
+                    else "" end)
+                  end
+                ), "\u0000"
+              ' < "$check_tmp/outcomes.tsv" > "$check_tmp/formatted.nul" 2>/dev/null || format_status=$?
             fi
-            if [ "$format_status" -eq 0 ] && [ -n "$results_joined" ] && [ -n "$annotation_summary" ]; then
+            if [ "$format_status" -eq 0 ]; then
+              {
+                IFS= read -r -d '' failed_count &&
+                  IFS= read -r -d '' results_joined &&
+                  IFS= read -r -d '' annotation_summary &&
+                  IFS= read -r -d '' slack_result_line &&
+                  IFS= read -r -d '' slack_entries_raw
+              } < "$check_tmp/formatted.nul" || format_status=$?
+            fi
+            if [ "$format_status" -eq 0 ] && [ "$failed_count" = "0" ]; then
+              printf '%s\n' '::notice title=Ordered image alias present::Registry read-back confirmed the expected build digest'
+              exit 0
+            elif [ "$format_status" -eq 0 ] && [ -n "$annotation_summary" ]; then
               read -r -a map_results <<<"$results_joined"
-              classify_sentences "${map_results[@]}"
-              has_failures=1
+              classify_map_retry "${map_results[@]:-unknown}"
+              has_entries_report=1
             else
-              classify_sentences "$status"
+              if [ "$status" = "present-at-expected-digest" ]; then
+                status="unknown"
+              fi
+              classify_map_retry "$status"
             fi
           else
-            classify_sentences "$status"
+            if [ "$status" = "present-at-expected-digest" ]; then
+              status="unknown"
+            fi
+            classify_map_retry "$status"
           fi
         fi
 
-        if [ "$has_failures" -eq 1 ]; then
-          printf '::error title=Ordered image alias not confirmed::%s. %s. %s.\n' "$(escape_annotation "$annotation_summary")" "$consequence" "$retry"
-        else
+        if [ "$is_map" -eq 0 ]; then
           printf '::error title=Ordered image alias not confirmed::%s. %s. %s.\n' "$status" "$consequence" "$retry"
+        elif [ "$has_entries_report" -eq 1 ]; then
+          printf '::error title=Ordered image alias not confirmed::%s. %s.\n' "$(escape_annotation "$annotation_summary")" "$retry"
+        else
+          printf '::error title=Ordered image alias not confirmed::%s. %s.\n' "$status" "$retry"
         fi
 
         if [ -z "$alert_token" ]; then
@@ -933,7 +1002,7 @@ runs:
         alert_map_mode=""
         alert_entries_block=""
         if [ "$is_map" -eq 1 ]; then
-          if [ "$has_failures" -eq 1 ]; then
+          if [ "$has_entries_report" -eq 1 ]; then
             alert_status="$slack_result_line"
             alert_map_mode="entries"
             alert_entries_block="$slack_entries_raw"
@@ -943,8 +1012,9 @@ runs:
         fi
 
         body_status=0
-        body="$(ALERT_STATUS="$alert_status" ALERT_CONSEQUENCE="$consequence" ALERT_RETRY="$retry" jq -R -s --arg map_mode "$alert_map_mode" "${jq_slack_escape}"'
+        body="$(ALERT_STATUS="$alert_status" ALERT_CONSEQUENCE="$consequence" ALERT_RETRY="$retry" jq -R -s --arg map_mode "$alert_map_mode" '
           def none_if_empty: if . == "" then "none" else . end;
+          def slack_escape: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
           rtrimstr("\n") as $entries_block |
           {
             channel: env.ALERT_SLACK_CHANNEL,
@@ -962,7 +1032,11 @@ runs:
               (if $entries_block != "" then ($entries_block | slack_escape) else empty end),
               "Commit: \(env.GITHUB_SHA[0:7])",
               "Run: \(env.GITHUB_SERVER_URL)/\(env.GITHUB_REPOSITORY)/actions/runs/\(env.GITHUB_RUN_ID)",
-              "\(env.ALERT_CONSEQUENCE). \(env.ALERT_RETRY)."
+              (if $map_mode == "" then
+                "\(env.ALERT_CONSEQUENCE). \(env.ALERT_RETRY)."
+              else
+                "\(env.ALERT_RETRY)."
+              end)
             ] | join("\n"))
           }' <<<"$alert_entries_block")" || body_status=$?
         if [ "$body_status" -ne 0 ]; then
