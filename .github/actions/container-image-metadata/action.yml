@@ -783,9 +783,6 @@ runs:
         declare +x entries_json="${ORDERED_RELEASE_ENTRIES:-}"
         declare +x outcomes_file="${ORDERED_RELEASE_OUTCOMES_FILE:-}"
         unset ORDERED_RELEASE_DIGESTS ORDERED_RELEASE_ENTRIES ORDERED_RELEASE_OUTCOMES_FILE
-        if [ -n "$map_input" ]; then
-          unset ORDERED_RELEASE_IMAGE
-        fi
 
         if [ -n "$alert_token" ]; then
           printf '%s\n' 'An alert token was supplied'
@@ -955,7 +952,6 @@ runs:
             classify_map_retry "$status"
           fi
         fi
-        unset map_input
 
         case "$report_kind" in
           single)
