@@ -21,7 +21,7 @@ export function createApi({ token, apiUrl = 'https://api.github.com', fetchImpl 
                     await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
                     continue;
                 }
-                throw new GuardError(`GitHub API ${res.status} for ${path}: ${await res.text()}`);
+                throw Object.assign(new GuardError(`GitHub API ${res.status} for ${path}: ${await res.text()}`), { status: res.status });
             }
         },
     };
@@ -65,8 +65,11 @@ async function prMergedAs(api, repo, commit) {
     const subject = commit.commit?.message?.split('\n')[0].trim() ?? '';
     const match = subject.match(/\(#(\d+)\)$/);
     if (!match) return null;
-    const pr = await api.get(`/repos/${repo}/pulls/${match[1]}`);
-    return pr.merged_at && pr.merge_commit_sha === commit.sha ? pr : null;
+    const pr = await api.get(`/repos/${repo}/pulls/${match[1]}`).catch((e) => {
+        if (e.status === 404) return null;
+        throw e;
+    });
+    return pr?.merged_at && pr.merge_commit_sha === commit.sha ? pr : null;
 }
 
 export function blockedApprovers(prs) {

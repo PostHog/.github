@@ -184,6 +184,14 @@ test('fails closed when the subject names a PR that is not merged', async () => 
     await assert.rejects(check(routes), new RegExp(`${f06586f} in the push does not belong to a merged PR`));
 });
 
+test('fails closed when the subject names a number with no PR', async () => {
+    const routes = withUnlinkedCommit(push([approval('bob')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'chore: x (#999)',
+    });
+    await assert.rejects(check(routes), new RegExp(`${f06586f} in the push does not belong to a merged PR`));
+});
+
 test('fails closed when the comparison does not list every commit', async () => {
     const routes = push([approval('bob')], [['c1', 1, 'alice', 'alice']]);
     routes[`/repos/${repo}/compare/${before}...${after}`].total_commits = 300;
