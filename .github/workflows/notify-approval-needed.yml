@@ -25,7 +25,7 @@ on:
         type: string
         default: "creatordate"
       base:
-        description: "Commit SHA or ref the release approval guard compares from instead of the push's before. Pass the same value as the release's enforce step. Ignored unless this workflow's guard pin has a base input."
+        description: "Full 40-character commit SHA the release approval guard compares from instead of the push's before. Pass the same value as the release's enforce step. Ignored unless this workflow's guard pin has a base input."
         required: false
         type: string
         default: ""

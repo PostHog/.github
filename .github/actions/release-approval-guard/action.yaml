@@ -11,9 +11,13 @@ inputs:
     required: false
     default: 'enforce'
   base:
-    description: 'Commit SHA or ref to compare from instead of the push''s `before`, e.g. the last release commit. Covers PRs whose release run was cancelled or failed. Empty keeps `before...after`.'
+    description: 'Full 40-character commit SHA to compare from instead of the push''s `before`, e.g. the last release commit. Refs and tags are rejected. Covers PRs whose release run was cancelled or failed. Empty keeps `before...after`.'
     required: false
     default: ''
+  require-base:
+    description: 'Set to `true` to fail when `base` is empty, so a caller that passes `base` cannot silently fall back to `before...after`. In `report` mode the failure is a warning with empty outputs.'
+    required: false
+    default: 'false'
   github-token:
     description: 'Token with `contents: read` and `pull-requests: read` on the repository, plus `actions: read` in `enforce` mode'
     required: false
@@ -47,5 +51,6 @@ runs:
         ENVIRONMENT: ${{ inputs.environment }}
         MODE: ${{ inputs.mode }}
         BASE: ${{ inputs.base }}
+        REQUIRE_BASE: ${{ inputs.require-base }}
         ACTION_PATH: ${{ github.action_path }}
       run: node "$ACTION_PATH/guard.mjs"

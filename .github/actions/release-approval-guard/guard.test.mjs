@@ -274,13 +274,20 @@ test('releaseRange keeps the push range when no base is set', () => {
 
 test('releaseRange compares from the base when set', () => {
     assert.deepEqual(releaseRange({ before, after }, ` ${base} `), { before: base, after });
-    assert.deepEqual(releaseRange({ before, after }, 'v1.2.3'), { before: 'v1.2.3', after });
 });
 
-test('releaseRange rejects a base that is not a SHA or ref name', () => {
-    for (const bad of ['a..b', 'a...b', 'x?y=1', 'a b', '../pulls']) {
-        assert.throws(() => releaseRange({ before, after }, bad), GuardError);
+test('releaseRange rejects a base that is not a full commit SHA', () => {
+    for (const bad of ['a..b', 'a...b', 'x?y=1', 'a b', '../pulls', 'posthog-node@5.0.0', 'v1.2.3', 'abc1234', 'e'.repeat(41), 'g'.repeat(40)]) {
+        assert.throws(() => releaseRange({ before, after }, bad), /is not a full 40-character commit SHA/);
     }
+});
+
+test('releaseRange requires a base only when require-base is set', () => {
+    assert.deepEqual(releaseRange({ before, after }, '', false), { before, after });
+    for (const empty of ['', '  ']) {
+        assert.throws(() => releaseRange({ before, after }, empty, true), /base input is empty, but require-base is set/);
+    }
+    assert.deepEqual(releaseRange({ before, after }, base, true), { before: base, after });
 });
 
 test('a base covers PRs from an earlier push whose release never ran', async () => {
@@ -306,16 +313,41 @@ test('a base before the last version bump fails closed on the bump commit', asyn
     );
 });
 
+const compareRoute = (status) => ({ [`/repos/${repo}/compare/${base}...${before}`]: { status } });
+
 test('assertReleaseBase passes when the base has no PR or only unmerged PRs', async () => {
     const path = `/repos/${repo}/commits/${base}/pulls`;
-    await assertReleaseBase(fakeApi({ [path]: [] }), repo, base);
-    await assertReleaseBase(fakeApi({ [path]: [{ number: 9, merged_at: null }] }), repo, base);
+    const compare = compareRoute('ahead');
+    await assertReleaseBase(fakeApi({ [path]: [], ...compare }), repo, base, before);
+    await assertReleaseBase(fakeApi({ [path]: [{ number: 9, merged_at: null }], ...compare }), repo, base, before);
 });
 
 test('assertReleaseBase rejects a base that belongs to a merged PR', async () => {
     const path = `/repos/${repo}/commits/${base}/pulls`;
-    const api = fakeApi({ [path]: [{ number: 9, merged_at: '2026-10-01T00:00:00Z' }] });
-    await assert.rejects(assertReleaseBase(api, repo, base), /merged PR #9/);
+    const api = fakeApi({ [path]: [{ number: 9, merged_at: '2026-10-01T00:00:00Z' }], ...compareRoute('ahead') });
+    await assert.rejects(assertReleaseBase(api, repo, base, before), /merged PR #9/);
+});
+
+test('assertReleaseBase accepts a base at or before the push\'s before', async () => {
+    const path = `/repos/${repo}/commits/${base}/pulls`;
+    for (const status of ['ahead', 'identical']) {
+        await assertReleaseBase(fakeApi({ [path]: [], ...compareRoute(status) }), repo, base, before);
+    }
+});
+
+test('assertReleaseBase rejects a base after or beside the push\'s before', async () => {
+    const path = `/repos/${repo}/commits/${base}/pulls`;
+    for (const status of ['behind', 'diverged']) {
+        const api = fakeApi({ [path]: [], ...compareRoute(status) });
+        await assert.rejects(assertReleaseBase(api, repo, base, before), /is not at or before the push's before/);
+    }
+});
+
+test('assertReleaseBase fails closed without a previous commit', async () => {
+    const api = fakeApi({ [`/repos/${repo}/commits/${base}/pulls`]: [] });
+    for (const missing of [undefined, '', '0'.repeat(40)]) {
+        await assert.rejects(assertReleaseBase(api, repo, base, missing), /has no previous commit/);
+    }
 });
 
 async function serve(routes) {
@@ -337,16 +369,17 @@ const runAsync = (env) =>
 
 const outputValue = (text, name) => text.match(new RegExp(`${name}<<(ghadelimiter_[\\w-]+)\\n([\\s\\S]*?)\\n\\1`))[2];
 
-async function runBoth(routes, baseValue) {
+async function runBoth(routes, baseValue, extraEnv = {}) {
     const server = await serve(routes);
     try {
         const dir = mkdtempSync(join(tmpdir(), 'guard-'));
         const eventPath = join(dir, 'event.json');
-        writeFileSync(eventPath, JSON.stringify({ before: '0'.repeat(40), after }));
+        writeFileSync(eventPath, JSON.stringify({ before, after }));
         const env = (mode) => ({
             MODE: mode,
             ENVIRONMENT: 'NPM Release',
             BASE: baseValue,
+            ...extraEnv,
             GH_TOKEN: 't',
             GITHUB_API_URL: server.url,
             GITHUB_REPOSITORY: repo,
@@ -368,9 +401,10 @@ async function runBoth(routes, baseValue) {
     }
 }
 
-const baseRoutes = (prs) => ({
+const baseRoutes = (prs, status = 'ahead') => ({
     ...push([approval('bob')], prs, base),
     [`/repos/${repo}/commits/${base}/pulls`]: [],
+    ...compareRoute(status),
 });
 
 test('report and enforce modes write the same PRs and blocked list for the same base', async () => {
@@ -400,10 +434,54 @@ test('a base that belongs to a merged PR fails enforce and empties report', asyn
     assert.match(enforce.stdout, /::error title=Release approval guard::.*merged PR #9/);
 });
 
-test('a base that is not a SHA or ref name fails enforce and empties report', async () => {
-    const { report, enforce, reportOutput } = await runBoth(baseRoutes([['c1', 1, 'alice', 'alice']]), 'a..b');
+test('a base that is not a full SHA fails enforce and empties report', async () => {
+    for (const bad of ['a..b', 'posthog-node@5.0.0', 'abc1234']) {
+        const { report, enforce, reportOutput } = await runBoth(baseRoutes([['c1', 1, 'alice', 'alice']]), bad);
+        assert.equal(report.code, 0, report.stdout);
+        assert.equal(outputValue(reportOutput, 'prs'), '');
+        assert.notEqual(enforce.code, 0, enforce.stdout);
+        assert.match(enforce.stdout, /is not a full 40-character commit SHA/);
+    }
+});
+
+test('a base inside the push fails enforce and empties report instead of dropping that push\'s PRs', async () => {
+    const fixBase = 'f'.repeat(40);
+    const prs = [
+        ['c1', 1, 'alice', 'alice'],
+        ['c2', 2, 'carol', 'carol'],
+    ];
+    for (const status of ['behind', 'diverged']) {
+        const routes = {
+            ...push([approval('alice')], prs, fixBase),
+            [`/repos/${repo}/commits/${fixBase}/pulls`]: [],
+            [`/repos/${repo}/compare/${fixBase}...${before}`]: { status },
+        };
+        const { report, enforce, reportOutput } = await runBoth(routes, fixBase);
+        assert.equal(report.code, 0, report.stdout);
+        assert.match(report.stdout, /::warning title=Release approval guard::.*is not at or before the push's before/);
+        assert.equal(outputValue(reportOutput, 'prs'), '');
+        assert.equal(outputValue(reportOutput, 'blocked_logins'), '');
+        assert.notEqual(enforce.code, 0, enforce.stdout);
+        assert.match(enforce.stdout, /::error title=Release approval guard::.*is not at or before the push's before/);
+    }
+});
+
+test('an empty base with require-base fails enforce and empties report', async () => {
+    const routes = baseRoutes([['c1', 1, 'alice', 'alice']]);
+    const { report, enforce, reportOutput } = await runBoth(routes, '', { REQUIRE_BASE: 'true' });
     assert.equal(report.code, 0, report.stdout);
+    assert.match(report.stdout, /::warning title=Release approval guard::The base input is empty, but require-base is set/);
     assert.equal(outputValue(reportOutput, 'prs'), '');
     assert.notEqual(enforce.code, 0, enforce.stdout);
-    assert.match(enforce.stdout, /is not a commit SHA or ref name/);
+    assert.match(enforce.stdout, /::error title=Release approval guard::The base input is empty, but require-base is set/);
+});
+
+test('an empty base without require-base keeps the push range', async () => {
+    const routes = push([approval('bob')], [['c1', 1, 'alice', 'alice']]);
+    const { report, enforce, reportOutput, enforceOutput } = await runBoth(routes, '');
+    assert.equal(report.code, 0, report.stdout);
+    assert.equal(enforce.code, 0, enforce.stdout);
+    assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${before}\\.\\.\\.${after}`));
+    assert.equal(outputValue(reportOutput, 'prs'), '1');
+    assert.equal(outputValue(enforceOutput, 'prs'), '1');
 });
