@@ -58,9 +58,10 @@ Titles are escaped for Slack (`&`, `<`, `>`). `prs_mrkdwn` is capped to fit a Sl
 ## Behavior
 
 - It finds every PR in the push that triggered the run (`before...after`). A merge queue can merge several PRs in one push.
+- It finds each commit's PR through GitHub's commit-to-PR link. GitHub's merge queue leaves some merge commits of a stack without that link. For those it reads the trailing `(#N)` in the commit subject and accepts PR #N only if it is merged with that commit as its `merge_commit_sha`.
 - It blocks approval by each PR's author and by whoever queued it. With GitHub's merge queue, `merged_by` is the person who added the PR to the queue. With Trunk, it's `trunk-io[bot]`, so only the author is checked.
 - On events other than `push`, it does nothing, because GitHub's own check already excludes whoever triggered the run.
-- It fails closed if the run has no approval for the environment, if a commit in the push isn't part of a merged PR, or if the push range can't be listed in full.
+- It fails closed if the run has no approval for the environment, if a commit in the push isn't part of a merged PR by either route, or if the push range can't be listed in full.
 - After a block, re-run the failed jobs. That requests a new approval, and a different approver must give it. The approvals endpoint then lists only the new approval, so the guard passes on the next attempt.
 - Like the setting it replaces, it only covers the PRs in the triggering push. If a release also publishes earlier unreleased changes, their authors aren't excluded.
 
