@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import {
     blockedApprovers,
     blockedMrkdwn,
     checkReleaseApproval,
+    assertReleaseBase,
     createApi,
     GuardError,
     guardOutputs,
@@ -305,6 +306,18 @@ test('a base before the last version bump fails closed on the bump commit', asyn
     );
 });
 
+test('assertReleaseBase passes when the base has no PR or only unmerged PRs', async () => {
+    const path = `/repos/${repo}/commits/${base}/pulls`;
+    await assertReleaseBase(fakeApi({ [path]: [] }), repo, base);
+    await assertReleaseBase(fakeApi({ [path]: [{ number: 9, merged_at: null }] }), repo, base);
+});
+
+test('assertReleaseBase rejects a base that belongs to a merged PR', async () => {
+    const path = `/repos/${repo}/commits/${base}/pulls`;
+    const api = fakeApi({ [path]: [{ number: 9, merged_at: '2026-10-01T00:00:00Z' }] });
+    await assert.rejects(assertReleaseBase(api, repo, base), /merged PR #9/);
+});
+
 async function serve(routes) {
     const server = createServer((req, res) => {
         const body = routes[req.url];
@@ -324,12 +337,8 @@ const runAsync = (env) =>
 
 const outputValue = (text, name) => text.match(new RegExp(`${name}<<(ghadelimiter_[\\w-]+)\\n([\\s\\S]*?)\\n\\1`))[2];
 
-test('report and enforce modes write the same PRs and blocked list for the same base', async () => {
-    const prs = [
-        ['c1', 1, 'alice', 'github-merge-queue[bot]'],
-        ['c2', 2, 'carol', 'carol'],
-    ];
-    const server = await serve(push([approval('bob')], prs, base));
+async function runBoth(routes, baseValue) {
+    const server = await serve(routes);
     try {
         const dir = mkdtempSync(join(tmpdir(), 'guard-'));
         const eventPath = join(dir, 'event.json');
@@ -337,7 +346,7 @@ test('report and enforce modes write the same PRs and blocked list for the same 
         const env = (mode) => ({
             MODE: mode,
             ENVIRONMENT: 'NPM Release',
-            BASE: base,
+            BASE: baseValue,
             GH_TOKEN: 't',
             GITHUB_API_URL: server.url,
             GITHUB_REPOSITORY: repo,
@@ -348,17 +357,53 @@ test('report and enforce modes write the same PRs and blocked list for the same 
         });
         const report = await runAsync(env('report'));
         const enforce = await runAsync(env('enforce'));
-        assert.equal(report.code, 0, report.stdout);
-        assert.equal(enforce.code, 0, enforce.stdout);
-        assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${base}\\.\\.\\.${after}`));
-        const reportOutput = readFileSync(join(dir, 'report-output'), 'utf8');
-        const enforceOutput = readFileSync(join(dir, 'enforce-output'), 'utf8');
-        for (const name of ['prs', 'blocked_logins', 'blocked_mrkdwn', 'prs_mrkdwn']) {
-            assert.equal(outputValue(reportOutput, name), outputValue(enforceOutput, name), name);
-        }
-        assert.equal(outputValue(enforceOutput, 'prs'), '1,2');
-        assert.equal(outputValue(enforceOutput, 'blocked_logins'), 'alice,carol');
+        return {
+            report,
+            enforce,
+            reportOutput: readFileSync(join(dir, 'report-output'), 'utf8'),
+            enforceOutput: existsSync(join(dir, 'enforce-output')) ? readFileSync(join(dir, 'enforce-output'), 'utf8') : '',
+        };
     } finally {
         server.close();
     }
+}
+
+const baseRoutes = (prs) => ({
+    ...push([approval('bob')], prs, base),
+    [`/repos/${repo}/commits/${base}/pulls`]: [],
+});
+
+test('report and enforce modes write the same PRs and blocked list for the same base', async () => {
+    const prs = [
+        ['c1', 1, 'alice', 'github-merge-queue[bot]'],
+        ['c2', 2, 'carol', 'carol'],
+    ];
+    const { report, enforce, reportOutput, enforceOutput } = await runBoth(baseRoutes(prs), base);
+    assert.equal(report.code, 0, report.stdout);
+    assert.equal(enforce.code, 0, enforce.stdout);
+    assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${base}\\.\\.\\.${after}`));
+    for (const name of ['prs', 'blocked_logins', 'blocked_mrkdwn', 'prs_mrkdwn']) {
+        assert.equal(outputValue(reportOutput, name), outputValue(enforceOutput, name), name);
+    }
+    assert.equal(outputValue(enforceOutput, 'prs'), '1,2');
+    assert.equal(outputValue(enforceOutput, 'blocked_logins'), 'alice,carol');
+});
+
+test('a base that belongs to a merged PR fails enforce and empties report', async () => {
+    const routes = baseRoutes([['c1', 1, 'alice', 'alice']]);
+    routes[`/repos/${repo}/commits/${base}/pulls`] = [{ number: 9, merged_at: '2026-10-01T00:00:00Z' }];
+    const { report, enforce, reportOutput } = await runBoth(routes, base);
+    assert.equal(report.code, 0, report.stdout);
+    assert.match(report.stdout, /::warning title=Release approval guard::.*merged PR #9/);
+    assert.equal(outputValue(reportOutput, 'prs'), '');
+    assert.notEqual(enforce.code, 0, enforce.stdout);
+    assert.match(enforce.stdout, /::error title=Release approval guard::.*merged PR #9/);
+});
+
+test('a base that is not a SHA or ref name fails enforce and empties report', async () => {
+    const { report, enforce, reportOutput } = await runBoth(baseRoutes([['c1', 1, 'alice', 'alice']]), 'a..b');
+    assert.equal(report.code, 0, report.stdout);
+    assert.equal(outputValue(reportOutput, 'prs'), '');
+    assert.notEqual(enforce.code, 0, enforce.stdout);
+    assert.match(enforce.stdout, /is not a commit SHA or ref name/);
 });

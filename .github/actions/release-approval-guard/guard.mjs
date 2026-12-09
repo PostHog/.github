@@ -59,6 +59,16 @@ export async function pushedPrs(api, repo, before, after) {
     return Promise.all([...numbers].sort((a, b) => a - b).map((n) => api.get(`/repos/${repo}/pulls/${n}`)));
 }
 
+export async function assertReleaseBase(api, repo, base) {
+    const pulls = await api.get(`/repos/${repo}/commits/${base}/pulls`);
+    const merged = pulls.find((pr) => pr.merged_at);
+    if (merged) {
+        throw new GuardError(
+            `The base ${JSON.stringify(base)} belongs to merged PR #${merged.number}, so it is not a release commit.`,
+        );
+    }
+}
+
 export function blockedApprovers(prs) {
     const blocked = new Map();
     const block = (login, reason) => {
@@ -139,7 +149,7 @@ export function releaseRange({ before, after }, base = '') {
     base = base.trim();
     if (!base) return { before, after };
     if (!/^[\w./-]+$/.test(base) || base.includes('..')) {
-        throw new GuardError(`The base input "${base}" is not a commit SHA or ref name.`);
+        throw new GuardError(`The base input ${JSON.stringify(base)} is not a commit SHA or ref name.`);
     }
     return { before: base, after };
 }
@@ -148,12 +158,14 @@ function pushContext(env) {
     const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
     const { before, after } = releaseRange(event, env.BASE);
     console.log(`Checking the PRs in ${before}...${after}`);
-    return { api: createApi({ token: env.GH_TOKEN, apiUrl: env.GITHUB_API_URL }), repo: env.GITHUB_REPOSITORY, before, after };
+    const base = env.BASE?.trim() ?? '';
+    return { api: createApi({ token: env.GH_TOKEN, apiUrl: env.GITHUB_API_URL }), repo: env.GITHUB_REPOSITORY, before, after, base };
 }
 
 async function runReport(env) {
     try {
-        const { api, repo, before, after } = pushContext(env);
+        const { api, repo, before, after, base } = pushContext(env);
+        if (base) await assertReleaseBase(api, repo, base);
         const prs = await pushedPrs(api, repo, before, after);
         const outputs = guardOutputs(prs, blockedApprovers(prs));
         writeOutputs(env.GITHUB_OUTPUT, outputs);
@@ -168,7 +180,8 @@ async function runReport(env) {
 async function runEnforce(env) {
     const environment = env.ENVIRONMENT?.trim();
     if (!environment) throw new GuardError('The environment input is required.');
-    const { api, repo, before, after } = pushContext(env);
+    const { api, repo, before, after, base } = pushContext(env);
+    if (base) await assertReleaseBase(api, repo, base);
 
     const result = await checkReleaseApproval({ api, repo, runId: env.GITHUB_RUN_ID, environment, before, after });
     writeOutputs(env.GITHUB_OUTPUT, guardOutputs(result.pullRequests, result.blocked, result.violations));

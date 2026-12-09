@@ -60,7 +60,7 @@ Titles are escaped for Slack (`&`, `<`, `>`). `prs_mrkdwn` is capped to fit a Sl
 
 By default the guard checks the PRs in the triggering push only. If that release run is cancelled or fails, its PRs' changesets ship with the next release, whose push doesn't contain them, so their authors aren't excluded. Pass `base` to check everything since the last release instead: the guard compares `base...after`, where `after` is still the push's head.
 
-The caller resolves `base`, so the action stays generic. Pass the last release commit itself, not a commit before it. The compare range then starts after it, so the release bot's own commit, which has no PR, is left out. Any other commit without a merged PR still fails the guard. Pass the same value to `report` and `enforce`, so the approval request names the same people the release blocks.
+The caller resolves `base`, so the action stays generic. Pass the last release commit itself, not a commit before it. The compare range then starts after it, so the release bot's own commit, which has no PR, is left out. Any other commit without a merged PR still fails the guard. The guard also fails if `base` itself belongs to a merged PR, so a PR commit can't pose as the release base. Pass the same value to `report` and `enforce`, so the approval request names the same people the release blocks.
 
 In posthog-js, the last release commit is the last `[version bump]` commit from the releaser bot. Resolve it once from the pushed commit, in a job that checks out with `fetch-depth: 0`, and pass it to both steps:
 
@@ -70,7 +70,7 @@ In posthog-js, the last release commit is the last `[version bump]` commit from 
   run: |
       set -euo pipefail
       base=$(git log -1 --format=%H --fixed-strings --grep='[version bump]' \
-          --author='releaser-posthog-js[bot]' "$GITHUB_SHA")
+          --author='<249978072+releaser-posthog-js[bot]@users.noreply.github.com>' "$GITHUB_SHA")
       if [ -z "$base" ]; then
           echo "::error::No release commit before $GITHUB_SHA."
           exit 1
@@ -78,7 +78,9 @@ In posthog-js, the last release commit is the last `[version bump]` commit from 
       echo "sha=$base" >> "$GITHUB_OUTPUT"
 ```
 
-Expose `steps.release-base.outputs.sha` as a job output, then set `base` from it on the guard step, and the same `base` input on `notify-approval-needed.yml`, which passes it to its report step. The compare API lists at most 250 commits. A longer range fails the guard rather than skipping commits.
+Expose `steps.release-base.outputs.sha` as a job output, then set `base` from it on the guard step, and the same `base` input on `notify-approval-needed.yml`. That workflow forwards it to its report step only from a commit whose guard pin has the `base` input. Older pins ignore it. The compare API lists at most 250 commits. A longer range fails the guard rather than skipping commits.
+
+A commit without a merged PR fails every later release while `base` is set, because the range only moves when a release commit lands and the failing guard stops that. To release past such a commit, run that release once without `base`. Callers should keep a way to do that.
 
 ## Behavior
 
