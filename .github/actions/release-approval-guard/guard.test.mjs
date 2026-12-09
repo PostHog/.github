@@ -288,8 +288,7 @@ test('a base covers PRs from an earlier push whose release never ran', async () 
         ['c2', 2, 'carol', 'carol'],
     ];
     const routes = push([approval('alice')], prs, base);
-    const { before: from } = releaseRange({ before, after }, base);
-    const result = await checkReleaseApproval({ api: fakeApi(routes), repo, runId: 7, environment: 'NPM Release', before: from, after });
+    const result = await checkReleaseApproval({ api: fakeApi(routes), repo, runId: 7, environment: 'NPM Release', before: base, after });
     assert.deepEqual(result.pullRequests.map((p) => p.number), [1, 2]);
     assert.deepEqual(result.violations.map((v) => v.login), ['alice']);
 });
