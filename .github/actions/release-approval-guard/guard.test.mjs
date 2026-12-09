@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import test from 'node:test';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,7 @@ import {
     GuardError,
     guardOutputs,
     prsMrkdwn,
+    releaseRange,
     writeOutputs,
 } from './guard.mjs';
 
@@ -22,6 +24,7 @@ const API = 'https://api.github.test';
 const script = fileURLToPath(new URL('./guard.mjs', import.meta.url));
 const before = 'b'.repeat(40);
 const after = 'a'.repeat(40);
+const base = 'e'.repeat(40);
 
 function fakeApi(routes, failures = {}) {
     const fetchImpl = async (url) => {
@@ -43,10 +46,10 @@ const approval = (login, environment = 'NPM Release', state = 'approved') => ({
 });
 
 // Each entry is [commit sha, PR number, author, merged_by].
-function push(approvals, prs) {
+function push(approvals, prs, from = before) {
     const routes = {
         [`/repos/${repo}/actions/runs/7/approvals`]: approvals,
-        [`/repos/${repo}/compare/${before}...${after}`]: {
+        [`/repos/${repo}/compare/${from}...${after}`]: {
             total_commits: prs.length,
             commits: prs.map(([sha]) => ({ sha })),
         },
@@ -261,4 +264,102 @@ test('guardOutputs lists only violating approvers in violations_mrkdwn', async (
     assert.equal(outputs.violations_mrkdwn, '<https://github.com/alice|alice> (author of #1)');
     assert.match(outputs.blocked_mrkdwn, /bob/);
     assert.equal(guardOutputs(result.pullRequests, result.blocked).violations_mrkdwn, '');
+});
+
+test('releaseRange keeps the push range when no base is set', () => {
+    assert.deepEqual(releaseRange({ before, after }), { before, after });
+    assert.deepEqual(releaseRange({ before, after }, '  '), { before, after });
+});
+
+test('releaseRange compares from the base when set', () => {
+    assert.deepEqual(releaseRange({ before, after }, ` ${base} `), { before: base, after });
+    assert.deepEqual(releaseRange({ before, after }, 'v1.2.3'), { before: 'v1.2.3', after });
+});
+
+test('releaseRange rejects a base that is not a SHA or ref name', () => {
+    for (const bad of ['a..b', 'a...b', 'x?y=1', 'a b', '../pulls']) {
+        assert.throws(() => releaseRange({ before, after }, bad), GuardError);
+    }
+});
+
+test('a base covers PRs from an earlier push whose release never ran', async () => {
+    const prs = [
+        ['c1', 1, 'alice', 'github-merge-queue[bot]'],
+        ['c2', 2, 'carol', 'carol'],
+    ];
+    const routes = push([approval('alice')], prs, base);
+    const { before: from } = releaseRange({ before, after }, base);
+    const result = await checkReleaseApproval({ api: fakeApi(routes), repo, runId: 7, environment: 'NPM Release', before: from, after });
+    assert.deepEqual(result.pullRequests.map((p) => p.number), [1, 2]);
+    assert.deepEqual(result.violations.map((v) => v.login), ['alice']);
+});
+
+test('a base before the last version bump fails closed on the bump commit', async () => {
+    const routes = push([approval('bob')], [['c1', 1, 'alice', 'alice']], base);
+    const compare = routes[`/repos/${repo}/compare/${base}...${after}`];
+    compare.commits.unshift({ sha: 'bump' });
+    compare.total_commits++;
+    routes[`/repos/${repo}/commits/bump/pulls`] = [];
+    await assert.rejects(
+        checkReleaseApproval({ api: fakeApi(routes), repo, runId: 7, environment: 'NPM Release', before: base, after }),
+        /bump in the push does not belong to a merged PR/,
+    );
+});
+
+async function serve(routes) {
+    const server = createServer((req, res) => {
+        const body = routes[req.url];
+        res.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(body ?? { message: `no route ${req.url}` }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return { url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() };
+}
+
+const runAsync = (env) =>
+    new Promise((resolve) =>
+        execFile('node', [script], { env: { ...process.env, ...env }, encoding: 'utf8' }, (error, stdout) =>
+            resolve({ code: error?.code ?? 0, stdout }),
+        ),
+    );
+
+const outputValue = (text, name) => text.match(new RegExp(`${name}<<(ghadelimiter_[\\w-]+)\\n([\\s\\S]*?)\\n\\1`))[2];
+
+test('report and enforce modes write the same PRs and blocked list for the same base', async () => {
+    const prs = [
+        ['c1', 1, 'alice', 'github-merge-queue[bot]'],
+        ['c2', 2, 'carol', 'carol'],
+    ];
+    const server = await serve(push([approval('bob')], prs, base));
+    try {
+        const dir = mkdtempSync(join(tmpdir(), 'guard-'));
+        const eventPath = join(dir, 'event.json');
+        writeFileSync(eventPath, JSON.stringify({ before: '0'.repeat(40), after }));
+        const env = (mode) => ({
+            MODE: mode,
+            ENVIRONMENT: 'NPM Release',
+            BASE: base,
+            GH_TOKEN: 't',
+            GITHUB_API_URL: server.url,
+            GITHUB_REPOSITORY: repo,
+            GITHUB_RUN_ID: '7',
+            GITHUB_EVENT_NAME: 'push',
+            GITHUB_EVENT_PATH: eventPath,
+            GITHUB_OUTPUT: join(dir, `${mode}-output`),
+        });
+        const report = await runAsync(env('report'));
+        const enforce = await runAsync(env('enforce'));
+        assert.equal(report.code, 0, report.stdout);
+        assert.equal(enforce.code, 0, enforce.stdout);
+        assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${base}\\.\\.\\.${after}`));
+        const reportOutput = readFileSync(join(dir, 'report-output'), 'utf8');
+        const enforceOutput = readFileSync(join(dir, 'enforce-output'), 'utf8');
+        for (const name of ['prs', 'blocked_logins', 'blocked_mrkdwn', 'prs_mrkdwn']) {
+            assert.equal(outputValue(reportOutput, name), outputValue(enforceOutput, name), name);
+        }
+        assert.equal(outputValue(enforceOutput, 'prs'), '1,2');
+        assert.equal(outputValue(enforceOutput, 'blocked_logins'), 'alice,carol');
+    } finally {
+        server.close();
+    }
 });

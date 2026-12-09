@@ -30,6 +30,7 @@ It needs no checkout. It needs Node, which GitHub-hosted runners include.
 | -------------- | ---------------- | -------------------------------------------------------------------------------------------- |
 | `environment`  |                  | Environment whose approval gates the release. Required in `enforce` mode.                    |
 | `mode`         | `enforce`        | `enforce` fails the job on a blocked approval. `report` never fails and only writes outputs. |
+| `base`         |                  | Commit SHA or ref to compare from instead of the push's `before`. See [Release base](#release-base). |
 | `github-token` | `github.token`   | Token for the GitHub API.                                                                    |
 
 ## Report mode
@@ -55,13 +56,37 @@ It lists the PRs in the push and who can't approve them. It never calls the appr
 
 Titles are escaped for Slack (`&`, `<`, `>`). `prs_mrkdwn` is capped to fit a Slack field. Bots such as the merge queue are left out of the blocked list.
 
+## Release base
+
+By default the guard checks the PRs in the triggering push only. If that release run is cancelled or fails, its PRs' changesets ship with the next release, whose push doesn't contain them, so their authors aren't excluded. Pass `base` to check everything since the last release instead: the guard compares `base...after`, where `after` is still the push's head.
+
+The caller resolves `base`, so the action stays generic. Pass the last release commit itself, not a commit before it. The compare range then starts after it, so the release bot's own commit, which has no PR, is left out. Any other commit without a merged PR still fails the guard. Pass the same value to `report` and `enforce`, so the approval request names the same people the release blocks.
+
+In posthog-js, the last release commit is the last `[version bump]` commit from the releaser bot. Resolve it once from the pushed commit, in a job that checks out with `fetch-depth: 0`, and pass it to both steps:
+
+```yaml
+- name: Find the last release commit
+  id: release-base
+  run: |
+      set -euo pipefail
+      base=$(git log -1 --format=%H --fixed-strings --grep='[version bump]' \
+          --author='releaser-posthog-js[bot]' "$GITHUB_SHA")
+      if [ -z "$base" ]; then
+          echo "::error::No release commit before $GITHUB_SHA."
+          exit 1
+      fi
+      echo "sha=$base" >> "$GITHUB_OUTPUT"
+```
+
+Expose `steps.release-base.outputs.sha` as a job output, then set `base` from it on the guard step, and the same `base` input on `notify-approval-needed.yml`, which passes it to its report step. The compare API lists at most 250 commits. A longer range fails the guard rather than skipping commits.
+
 ## Behavior
 
-- It finds every PR in the push that triggered the run (`before...after`). A merge queue can merge several PRs in one push.
+- It finds every PR in the push that triggered the run (`before...after`), or since `base` when set (`base...after`). A merge queue can merge several PRs in one push.
 - It blocks approval by each PR's author and by whoever queued it. With GitHub's merge queue, `merged_by` is the person who added the PR to the queue. With Trunk, it's `trunk-io[bot]`, so only the author is checked.
 - On events other than `push`, it does nothing, because GitHub's own check already excludes whoever triggered the run.
 - It fails closed if the run has no approval for the environment, if a commit in the push isn't part of a merged PR, or if the push range can't be listed in full.
 - After a block, re-run the failed jobs. That requests a new approval, and a different approver must give it. The approvals endpoint then lists only the new approval, so the guard passes on the next attempt.
-- Like the setting it replaces, it only covers the PRs in the triggering push. If a release also publishes earlier unreleased changes, their authors aren't excluded.
+- Without `base`, like the setting it replaces, it only covers the PRs in the triggering push. If a release also publishes earlier unreleased changes, their authors aren't excluded.
 
 Run the tests with `node --test .github/actions/release-approval-guard/guard.test.mjs`.

@@ -10,6 +10,10 @@ inputs:
     description: '`enforce` fails the job when an approver authored or queued a PR in the push. `report` only lists the PRs and who is excluded, never fails, and needs no approval to exist yet.'
     required: false
     default: 'enforce'
+  base:
+    description: 'Commit SHA or ref to compare from instead of the push''s `before`, e.g. the last release commit. Covers PRs whose release run was cancelled or failed. Empty keeps `before...after`.'
+    required: false
+    default: ''
   github-token:
     description: 'Token with `contents: read` and `pull-requests: read` on the repository, plus `actions: read` in `enforce` mode'
     required: false
@@ -42,5 +46,6 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         ENVIRONMENT: ${{ inputs.environment }}
         MODE: ${{ inputs.mode }}
+        BASE: ${{ inputs.base }}
         ACTION_PATH: ${{ github.action_path }}
       run: node "$ACTION_PATH/guard.mjs"

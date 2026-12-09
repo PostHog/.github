@@ -24,6 +24,11 @@ on:
         required: false
         type: string
         default: "creatordate"
+      base:
+        description: "Commit SHA or ref the release approval guard compares from instead of the push's before. Pass the same value as the release's enforce step."
+        required: false
+        type: string
+        default: ""
     secrets:
       slack_bot_token:
         required: true
@@ -118,6 +123,7 @@ jobs:
         uses: PostHog/.github/.github/actions/release-approval-guard@f0431489d137b9e7474fc428cf176e4c668cc4a2 # main
         with:
           mode: report
+          base: ${{ inputs.base }}
           github-token: ${{ github.token }}
 
       - name: Build Slack payload

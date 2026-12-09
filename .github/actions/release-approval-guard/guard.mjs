@@ -133,8 +133,21 @@ export async function checkReleaseApproval({ api, repo, runId, environment, befo
     return { approvers, pullRequests, blocked, violations };
 }
 
+// A base widens the range from the triggering push to everything since the last release, so PRs from a
+// cancelled or failed release run are still checked when their changesets ship with the next one.
+export function releaseRange({ before, after }, base = '') {
+    base = base.trim();
+    if (!base) return { before, after };
+    if (!/^[\w./-]+$/.test(base) || base.includes('..')) {
+        throw new GuardError(`The base input "${base}" is not a commit SHA or ref name.`);
+    }
+    return { before: base, after };
+}
+
 function pushContext(env) {
-    const { before, after } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+    const { before, after } = releaseRange(event, env.BASE);
+    console.log(`Checking the PRs in ${before}...${after}`);
     return { api: createApi({ token: env.GH_TOKEN, apiUrl: env.GITHUB_API_URL }), repo: env.GITHUB_REPOSITORY, before, after };
 }
 
