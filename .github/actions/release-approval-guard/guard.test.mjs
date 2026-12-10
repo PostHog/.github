@@ -415,7 +415,7 @@ test('report and enforce modes write the same PRs and blocked list for the same 
     const { report, enforce, reportOutput, enforceOutput } = await runBoth(baseRoutes(prs), base);
     assert.equal(report.code, 0, report.stdout);
     assert.equal(enforce.code, 0, enforce.stdout);
-    assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${base}\\.\\.\\.${after}`));
+    assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${base}\\.\\.\\.${after} \\(since base\\)`));
     for (const name of ['prs', 'blocked_logins', 'blocked_mrkdwn', 'prs_mrkdwn']) {
         assert.equal(outputValue(reportOutput, name), outputValue(enforceOutput, name), name);
     }
@@ -481,7 +481,7 @@ test('an empty base without require-base keeps the push range', async () => {
     const { report, enforce, reportOutput, enforceOutput } = await runBoth(routes, '');
     assert.equal(report.code, 0, report.stdout);
     assert.equal(enforce.code, 0, enforce.stdout);
-    assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${before}\\.\\.\\.${after}`));
+    assert.match(enforce.stdout, new RegExp(`Checking the PRs in ${before}\\.\\.\\.${after} \\(push range\\)`));
     assert.equal(outputValue(reportOutput, 'prs'), '1');
     assert.equal(outputValue(enforceOutput, 'prs'), '1');
 });

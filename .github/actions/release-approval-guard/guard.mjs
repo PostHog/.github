@@ -169,9 +169,9 @@ export function releaseRange({ before, after }, base = '', requireBase = false) 
 function pushContext(env) {
     const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
     const requireBase = env.REQUIRE_BASE?.trim().toLowerCase() === 'true';
-    const { before, after } = releaseRange(event, env.BASE, requireBase);
-    console.log(`Checking the PRs in ${before}...${after}`);
     const base = env.BASE?.trim() ?? '';
+    const { before, after } = releaseRange(event, base, requireBase);
+    console.log(`Checking the PRs in ${before}...${after} (${base ? 'since base' : 'push range'})`);
     return {
         api: createApi({ token: env.GH_TOKEN, apiUrl: env.GITHUB_API_URL }),
         repo: env.GITHUB_REPOSITORY,
