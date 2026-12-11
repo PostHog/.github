@@ -1,0 +1,190 @@
+name: "Dispatch workflow via AWS OIDC"
+description: >-
+  Assumes an AWS IAM role via GitHub OIDC, reads a GitHub App private key from
+  AWS Secrets Manager without modifying runner AWS credentials in GITHUB_ENV,
+  mints a short-lived actions:write installation token, and triggers a
+  workflow_dispatch event on the target repository.
+
+inputs:
+  role-arn:
+    description: "AWS IAM role ARN trusted via GitHub OIDC to read the secret."
+    required: true
+  secret-id:
+    description: "AWS Secrets Manager secret ID or ARN containing JSON {app_id, private_key}."
+    required: true
+  aws-region:
+    description: "AWS region for STS and Secrets Manager."
+    required: false
+    default: "us-east-1"
+  owner:
+    description: "Target GitHub organization or user."
+    required: false
+    default: "PostHog"
+  repository:
+    description: "Target GitHub repository name (without owner)."
+    required: true
+  workflow:
+    description: "Target workflow file name (e.g. state-update.yml) or workflow ID."
+    required: true
+  ref:
+    description: "Target git ref (branch or tag) on the target repository."
+    required: false
+    default: "main"
+  inputs:
+    description: "JSON object of workflow_dispatch inputs (string values)."
+    required: false
+    default: "{}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Fetch GitHub App credentials via AWS OIDC
+      id: app_creds
+      shell: bash
+      env:
+        ROLE_ARN: ${{ inputs.role-arn }}
+        SECRET_ID: ${{ inputs.secret-id }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::Missing GitHub OIDC request environment. Add 'permissions: id-token: write' to the calling job."
+          exit 1
+        fi
+
+        oidc_token="$(curl --fail --silent --show-error \
+          -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r '.value')"
+        if [ -z "$oidc_token" ] || [ "$oidc_token" = "null" ]; then
+          echo "::error::Failed to obtain GitHub OIDC token for audience sts.amazonaws.com."
+          exit 1
+        fi
+
+        # Clear any caller AWS environment variables so this assume-role call
+        # never inherits or overwrites credentials configured elsewhere in the job.
+        creds_json="$(env \
+          -u AWS_ACCESS_KEY_ID \
+          -u AWS_SECRET_ACCESS_KEY \
+          -u AWS_SESSION_TOKEN \
+          -u AWS_PROFILE \
+          -u AWS_DEFAULT_PROFILE \
+          -u AWS_WEB_IDENTITY_TOKEN_FILE \
+          aws sts assume-role-with-web-identity \
+            --region "$AWS_REGION" \
+            --role-arn "$ROLE_ARN" \
+            --role-session-name "gh-dispatch-${RUN_ID}-${RUN_ATTEMPT}" \
+            --web-identity-token "$oidc_token" \
+            --duration-seconds 900 \
+            --output json)"
+
+        access_key="$(jq -r '.Credentials.AccessKeyId' <<<"$creds_json")"
+        secret_key="$(jq -r '.Credentials.SecretAccessKey' <<<"$creds_json")"
+        session_token="$(jq -r '.Credentials.SessionToken' <<<"$creds_json")"
+        echo "::add-mask::${access_key}"
+        echo "::add-mask::${secret_key}"
+        echo "::add-mask::${session_token}"
+
+        secret_json="$(AWS_ACCESS_KEY_ID="$access_key" \
+          AWS_SECRET_ACCESS_KEY="$secret_key" \
+          AWS_SESSION_TOKEN="$session_token" \
+          aws secretsmanager get-secret-value \
+            --region "$AWS_REGION" \
+            --secret-id "$SECRET_ID" \
+            --query SecretString \
+            --output text)"
+
+        app_id="$(jq -r '.app_id // ""' <<<"$secret_json" | tr -d '\n\r')"
+        private_key="$(jq -r '.private_key // ""' <<<"$secret_json")"
+        if [ -z "$app_id" ] || [ -z "$private_key" ]; then
+          echo "::error::Secret ${SECRET_ID} must be a JSON object with non-empty app_id and private_key fields."
+          exit 1
+        fi
+
+        echo "::add-mask::${app_id}"
+        # GitHub Actions masks single lines only; mask every line of the PEM block.
+        while IFS= read -r line; do
+          if [ -n "$line" ]; then
+            echo "::add-mask::${line}"
+          fi
+        done <<<"$private_key"
+
+        delim="EOF_$(openssl rand -hex 12)"
+        {
+          printf 'app_id=%s\n' "$app_id"
+          printf 'private_key<<%s\n%s\n%s\n' "$delim" "$private_key" "$delim"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Mint actions:write installation token
+      id: token
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      with:
+        client-id: ${{ steps.app_creds.outputs.app_id }}
+        private-key: ${{ steps.app_creds.outputs.private_key }}
+        owner: ${{ inputs.owner }}
+        repositories: ${{ inputs.repository }}
+        permission-actions: write
+
+    - name: Trigger workflow_dispatch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        OWNER: ${{ inputs.owner }}
+        REPOSITORY: ${{ inputs.repository }}
+        WORKFLOW: ${{ inputs.workflow }}
+        TARGET_REF: ${{ inputs.ref }}
+        DISPATCH_INPUTS: ${{ inputs.inputs }}
+      run: |
+        set -euo pipefail
+
+        if ! [[ "$OWNER" =~ ^[A-Za-z0-9._-]+$ ]] || ! [[ "$REPOSITORY" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Invalid owner or repository name."
+          exit 1
+        fi
+        if ! [[ "$WORKFLOW" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Invalid workflow identifier: ${WORKFLOW}"
+          exit 1
+        fi
+        if [ -z "$TARGET_REF" ] || [[ "$TARGET_REF" =~ [[:space:]] ]]; then
+          echo "::error::Invalid target ref."
+          exit 1
+        fi
+
+        if ! jq -e 'type == "object" and (to_entries | all(.value | type == "string"))' <<<"$DISPATCH_INPUTS" > /dev/null 2>&1; then
+          echo "::error::The inputs parameter must be a JSON object with string values."
+          exit 1
+        fi
+
+        body_file="$(mktemp)"
+        resp_file="$(mktemp)"
+        trap 'rm -f "$body_file" "$resp_file"' EXIT
+
+        jq -n --arg ref "$TARGET_REF" --argjson inputs "$DISPATCH_INPUTS" \
+          '{ref: $ref, inputs: $inputs}' > "$body_file"
+
+        url="https://api.github.com/repos/${OWNER}/${REPOSITORY}/actions/workflows/${WORKFLOW}/dispatches"
+        for attempt in 1 2 3; do
+          status="$(curl --silent --show-error -o "$resp_file" -w '%{http_code}' \
+            -X POST "$url" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/json" \
+            --data-binary "@${body_file}")"
+
+          if [ "$status" = "204" ]; then
+            echo "Dispatched ${OWNER}/${REPOSITORY}/${WORKFLOW} on ${TARGET_REF} (HTTP ${status})."
+            exit 0
+          fi
+
+          if [ "$attempt" -lt 3 ] && { [ "$status" = "429" ] || [ "$status" -ge 500 ]; }; then
+            echo "::warning::Dispatch returned HTTP ${status} (attempt ${attempt}/3); retrying..."
+            sleep $((attempt * 5))
+            continue
+          fi
+
+          echo "::error::Dispatch to ${OWNER}/${REPOSITORY}/${WORKFLOW} failed with HTTP ${status}: $(cat "$resp_file")"
+          exit 1
+        done
