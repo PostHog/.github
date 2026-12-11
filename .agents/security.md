@@ -151,6 +151,27 @@ environment approver authored or queued a PR in the push. Findings to report:
   add a link or a mention. `notify-approval-needed.yml` posts that text next to
   the approval button.
 
+## Dispatch workflow
+
+**The bug class:** a caller or PR input widens the token scope, escapes the
+target repository or branch boundary, injects into a shell command or GitHub
+API URL, or leaks a credential. `dispatch-workflow` holds the calling job's
+GitHub OIDC token, temporary AWS STS credentials, a GitHub App private key from
+AWS Secrets Manager, the signed App JWT, and a short-lived installation token
+scoped to `actions: write` on one target repository in the calling organization
+for ref `main`. Findings to report:
+
+- A wider `repositories` list or `permissions` map on the minted installation
+  token, or reintroducing caller-controlled `owner` or `ref` inputs.
+- Any credential (OIDC token, STS fields, private key, App JWT or installation
+  token) written to disk, `$GITHUB_OUTPUT`, `$GITHUB_ENV`, a log without
+  `::add-mask::`, or a process argument where stdin or a pipe is used.
+- An input (`repository`, `workflow`, `inputs`, `role-arn`, `secret-id` or
+  `aws-region`) that reaches a shell command or a GitHub API URL unvalidated or
+  unencoded, or a change that lets invalid inputs reach OIDC or AWS.
+- Removal of the caller `AWS_*` env-clearing list, explicit network timeouts,
+  or installation-token revocation in `finally`.
+
 ## Calibration — what is NOT a finding
 
 - Text in `profile/`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `README.md` and the
