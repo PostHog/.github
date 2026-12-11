@@ -120,6 +120,7 @@ async function githubRequest(
     body,
     timeoutMs = REQUEST_TIMEOUT_MS,
     isSuccess = (res) => res.ok,
+    parseJson = false,
   },
 ) {
   const headers = { ...API_HEADERS, Authorization: `Bearer ${bearer}` };
@@ -134,13 +135,17 @@ async function githubRequest(
     opts.body = JSON.stringify(body);
   }
 
+  const wrapFailure = (err) => {
+    const detail = err instanceof Error ? err.message : String(err);
+    const outcome = err?.name === "TimeoutError" ? "timed out" : "failed";
+    return new Error(`${phase} ${outcome}: ${detail}`, { cause: err });
+  };
+
   let res;
   try {
     res = await fetchImpl(`${GITHUB_API_BASE}${path}`, opts);
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    const outcome = err?.name === "TimeoutError" ? "timed out" : "failed";
-    throw new Error(`${phase} ${outcome}: ${detail}`, { cause: err });
+    throw wrapFailure(err);
   }
 
   if (!isSuccess(res)) {
@@ -149,7 +154,15 @@ async function githubRequest(
     throw new Error(`${phase} failed (HTTP ${res.status})${detail}`);
   }
 
-  return res;
+  if (!parseJson) {
+    return res;
+  }
+
+  try {
+    return await res.json();
+  } catch (err) {
+    throw wrapFailure(err);
+  }
 }
 
 export function createAppJwt(appId, privateKey, nowSeconds = Math.floor(Date.now() / 1000)) {
@@ -195,19 +208,19 @@ export async function dispatchWorkflow({
   const jwt = createAppJwt(appId, privateKey);
   maskValue(jwt);
 
-  const instRes = await githubRequest(fetchImpl, {
+  const instData = await githubRequest(fetchImpl, {
     phase: `Resolve GitHub App installation for ${request.owner}/${request.repository}`,
     method: "GET",
     path: `/repos/${encodedOwner}/${encodedRepository}/installation`,
     bearer: jwt,
+    parseJson: true,
   });
-  const instData = await instRes.json();
   const installationId = instData?.id;
   if (typeof installationId !== "number" || !Number.isSafeInteger(installationId) || installationId <= 0) {
     throw new Error(`Installation lookup for ${request.owner}/${request.repository} returned no valid installation id.`);
   }
 
-  const tokenRes = await githubRequest(fetchImpl, {
+  const tokenData = await githubRequest(fetchImpl, {
     phase: `Mint installation token for ${request.owner}/${request.repository}`,
     method: "POST",
     path: `/app/installations/${encodeURIComponent(String(installationId))}/access_tokens`,
@@ -216,8 +229,8 @@ export async function dispatchWorkflow({
       repositories: [request.repository],
       permissions: { actions: "write" },
     },
+    parseJson: true,
   });
-  const tokenData = await tokenRes.json();
   const token = tokenData?.token;
   if (typeof token !== "string" || token.trim().length === 0) {
     throw new Error(`Installation token response for ${request.owner}/${request.repository} contained no token.`);

@@ -154,6 +154,38 @@ function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
+const REAL_ENV_PATH = (() => {
+  const res = spawnSync("/bin/sh", ["-c", "command -v env"], { encoding: "utf8" });
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, "Expected 'env' on PATH");
+  const resolved = res.stdout.trim();
+  assert.ok(path.isAbsolute(resolved), `Expected absolute path for env, got: ${resolved}`);
+  return resolved;
+})();
+
+function parseArgCalls(text) {
+  const calls = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("CALL:")) {
+      calls.push({ tool: line.slice("CALL:".length), argv: [] });
+    } else if (line.startsWith("ARG:") && calls.length > 0) {
+      calls.at(-1).argv.push(line.slice("ARG:".length));
+    }
+  }
+  return calls;
+}
+
+function assertFlagValue(argv, flag, expected) {
+  const idx = argv.indexOf(flag);
+  assert.ok(idx >= 0 && idx + 1 < argv.length, `Expected ${flag} with a value in ${JSON.stringify(argv)}`);
+  const value = argv[idx + 1];
+  if (expected instanceof RegExp) {
+    assert.match(value, expected, `Unexpected value for ${flag}: ${value}`);
+  } else {
+    assert.equal(value, expected, `Unexpected value for ${flag}: ${value}`);
+  }
+}
+
 const POISON_AWS_OVERRIDES = {
   AWS_PROFILE: "poison-profile",
   AWS_DEFAULT_PROFILE: "poison-default",
@@ -177,7 +209,6 @@ function runActionShellStep({
   envOverrides = {},
   stsMode = "ok",
   smMode = "ok",
-  logEventsToStderr = false,
 } = {}) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatch-shell-test-"));
   try {
@@ -187,7 +218,6 @@ function runActionShellStep({
     const stepScript = path.join(tempDir, "step.sh");
     fs.writeFileSync(stepScript, ACTION_RUN_BLOCK);
 
-    const tracePath = path.join(tempDir, "trace.log");
     const argsPath = path.join(tempDir, "args.log");
     const curlStdinPath = path.join(tempDir, "curl-stdin.txt");
     const stsPipePath = path.join(tempDir, "sts-token-pipe.txt");
@@ -196,17 +226,30 @@ function runActionShellStep({
     const nodeStdinPath = path.join(tempDir, "node-stdin.txt");
     const combinedLogPath = path.join(tempDir, "combined.log");
 
-    fs.writeFileSync(tracePath, "");
     fs.writeFileSync(argsPath, "");
+
+    fs.writeFileSync(
+      path.join(stubBin, "env"),
+      `#!/bin/sh
+set -eu
+printf 'CALL:env\\n' >> ${shellQuote(argsPath)}
+for arg in "$@"; do
+  printf 'ARG:%s\\n' "$arg" >> ${shellQuote(argsPath)}
+done
+exec ${shellQuote(REAL_ENV_PATH)} "$@"
+`,
+      { mode: 0o755 },
+    );
 
     fs.writeFileSync(
       path.join(stubBin, "curl"),
       `#!/bin/sh
 set -eu
-echo "curl" >> ${shellQuote(tracePath)}
+printf 'CALL:curl\\n' >> ${shellQuote(argsPath)}
 for arg in "$@"; do
-  printf 'curl:%s\\n' "$arg" >> ${shellQuote(argsPath)}
+  printf 'ARG:%s\\n' "$arg" >> ${shellQuote(argsPath)}
 done
+echo "STUB_EVENT:curl" >&2
 cat > ${shellQuote(curlStdinPath)}
 printf '{"value":"DUMMY_OIDC_JWT_VALUE"}\\n'
 `,
@@ -219,16 +262,14 @@ printf '{"value":"DUMMY_OIDC_JWT_VALUE"}\\n'
 set -eu
 service="$1"
 op="$2"
-echo "aws:\${service}:\${op}" >> ${shellQuote(tracePath)}
+printf 'CALL:aws:%s\\n' "$service" >> ${shellQuote(argsPath)}
 for arg in "$@"; do
-  printf 'aws:%s:%s\\n' "$service" "$arg" >> ${shellQuote(argsPath)}
+  printf 'ARG:%s\\n' "$arg" >> ${shellQuote(argsPath)}
 done
-if [ "\${STUB_LOG_EVENTS:-0}" = "1" ]; then
-  echo "STUB_EVENT:aws:\${service}" >&2
-fi
+echo "STUB_EVENT:aws:\${service}:\${op}" >&2
 
 if [ "$service" = "sts" ] && [ "$op" = "assume-role-with-web-identity" ]; then
-  env > ${shellQuote(stsEnvPath)}
+  ${shellQuote(REAL_ENV_PATH)} > ${shellQuote(stsEnvPath)}
   token_arg=""
   prev=""
   for arg in "$@"; do
@@ -257,7 +298,7 @@ if [ "$service" = "sts" ] && [ "$op" = "assume-role-with-web-identity" ]; then
 fi
 
 if [ "$service" = "secretsmanager" ] && [ "$op" = "get-secret-value" ]; then
-  env > ${shellQuote(smEnvPath)}
+  ${shellQuote(REAL_ENV_PATH)} > ${shellQuote(smEnvPath)}
   case "\${STUB_SM_MODE:-ok}" in
     ok)
       printf '%s\\n' ${shellQuote(JSON.stringify({ SecretString: JSON.stringify({ app_id: "123456", private_key: "PLACEHOLDER_KEY" }) }))}
@@ -283,15 +324,16 @@ exit 91
       path.join(stubBin, "node"),
       `#!/bin/sh
 set -eu
+printf 'CALL:node\\n' >> ${shellQuote(argsPath)}
+for arg in "$@"; do
+  printf 'ARG:%s\\n' "$arg" >> ${shellQuote(argsPath)}
+done
 for arg in "$@"; do
   if [ "$arg" = "--validate" ]; then
     exec ${shellQuote(process.execPath)} "$@"
   fi
 done
-echo "node:dispatch" >> ${shellQuote(tracePath)}
-for arg in "$@"; do
-  printf 'node:%s\\n' "$arg" >> ${shellQuote(argsPath)}
-done
+echo "STUB_EVENT:node:dispatch" >&2
 cat > ${shellQuote(nodeStdinPath)}
 exit 0
 `,
@@ -321,7 +363,6 @@ exit 0
           ...POISON_AWS_CREDENTIALS,
           STUB_STS_MODE: stsMode,
           STUB_SM_MODE: smMode,
-          STUB_LOG_EVENTS: logEventsToStderr ? "1" : "0",
           ...envOverrides,
         },
       });
@@ -342,11 +383,18 @@ exit 0
           }),
       );
 
+    const output = readOptional(combinedLogPath);
+    const outputLines = output.split(/\r?\n/).filter(Boolean);
+    const trace = outputLines
+      .filter((line) => line.startsWith("STUB_EVENT:"))
+      .map((line) => line.slice("STUB_EVENT:".length));
+
     return {
       status: res.status,
-      output: readOptional(combinedLogPath),
-      trace: readOptional(tracePath).split(/\r?\n/).filter(Boolean),
-      args: readOptional(argsPath).split(/\r?\n/).filter(Boolean),
+      output,
+      outputLines,
+      trace,
+      calls: parseArgCalls(readOptional(argsPath)),
       curlStdin: readOptional(curlStdinPath),
       stsPipeToken: readOptional(stsPipePath),
       stsEnv: parseEnvDump(readOptional(stsEnvPath)),
@@ -586,6 +634,53 @@ test("dispatchWorkflow names phase, distinguishes timeout, and preserves cause o
       { method: "DELETE", url: "https://api.github.com/installation/token" },
     ],
   );
+});
+
+test("dispatchWorkflow names phase and preserves cause when JSON body read rejects on lookup or mint", async (t) => {
+  t.mock.method(console, "log", () => {});
+
+  const lookupBodyErr = new SyntaxError("Unexpected end of JSON input");
+  const lookupBodyFail = createFetchMock({
+    installationResponse: () => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw lookupBodyErr;
+      },
+    }),
+  });
+  await assert.rejects(
+    dispatchWorkflow(defaultDispatchArgs({ fetchImpl: lookupBodyFail.fetchImpl })),
+    (err) => {
+      assert.match(
+        err.message,
+        /Resolve GitHub App installation for example-org\/example-repo failed: Unexpected end of JSON input/,
+      );
+      assert.equal(err.cause, lookupBodyErr);
+      return true;
+    },
+  );
+  assert.equal(lookupBodyFail.calls.length, 1);
+
+  const mintBodyTimeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const mintBodyFail = createFetchMock({
+    tokenResponse: () => ({
+      ok: true,
+      status: 201,
+      json: async () => {
+        throw mintBodyTimeout;
+      },
+    }),
+  });
+  await assert.rejects(
+    dispatchWorkflow(defaultDispatchArgs({ fetchImpl: mintBodyFail.fetchImpl })),
+    (err) => {
+      assert.match(err.message, /Mint installation token for example-org\/example-repo timed out:/);
+      assert.equal(err.cause, mintBodyTimeout);
+      return true;
+    },
+  );
+  assert.equal(mintBodyFail.calls.length, 2);
 });
 
 for (const status of [200, 307, 429, 503]) {
@@ -921,8 +1016,8 @@ test("action.yml shell step stops before curl and aws on invalid request", () =>
   assert.deepEqual(res.trace, []);
 });
 
-test("action.yml shell step keeps credentials out of argv, clears caller AWS env, and masks before use", () => {
-  const res = runActionShellStep({ logEventsToStderr: true });
+test("action.yml shell step keeps credentials out of argv, clears caller AWS env, enforces flags, and masks before use", () => {
+  const res = runActionShellStep();
   assert.equal(res.status, 0, res.output);
   assert.deepEqual(res.trace, [
     "curl",
@@ -935,6 +1030,28 @@ test("action.yml shell step keeps credentials out of argv, clears caller AWS env
   assert.equal(res.stsPipeToken, "DUMMY_OIDC_JWT_VALUE");
   assert.equal(res.nodeStdin, '{"app_id":"123456","private_key":"PLACEHOLDER_KEY"}');
 
+  const envCalls = res.calls.filter((call) => call.tool === "env");
+  assert.equal(envCalls.length, 2, "Expected both AWS calls to run through env");
+  const nodeCalls = res.calls.filter((call) => call.tool === "node");
+  assert.equal(nodeCalls.length, 2, "Expected validate and dispatch node calls");
+  assert.deepEqual(nodeCalls[1].argv, [DISPATCH_SCRIPT]);
+
+  const curlCall = res.calls.find((call) => call.tool === "curl");
+  assert.ok(curlCall, "Expected recorded curl call");
+  assertFlagValue(curlCall.argv, "--config", "-");
+  assertFlagValue(curlCall.argv, "--connect-timeout", /^[1-9]\d*$/);
+  assertFlagValue(curlCall.argv, "--max-time", /^[1-9]\d*$/);
+
+  const stsCall = res.calls.find((call) => call.tool === "aws:sts");
+  assert.ok(stsCall, "Expected recorded aws sts call");
+  assertFlagValue(stsCall.argv, "--cli-connect-timeout", /^[1-9]\d*$/);
+  assertFlagValue(stsCall.argv, "--cli-read-timeout", /^[1-9]\d*$/);
+
+  const smCall = res.calls.find((call) => call.tool === "aws:secretsmanager");
+  assert.ok(smCall, "Expected recorded aws secretsmanager call");
+  assertFlagValue(smCall.argv, "--cli-connect-timeout", /^[1-9]\d*$/);
+  assertFlagValue(smCall.argv, "--cli-read-timeout", /^[1-9]\d*$/);
+
   const secrets = [
     "DUMMY_OIDC_REQ_BEARER",
     "DUMMY_OIDC_JWT_VALUE",
@@ -943,9 +1060,11 @@ test("action.yml shell step keeps credentials out of argv, clears caller AWS env
     "DUMMY_STS_SESSION_TOKEN",
     "PLACEHOLDER_KEY",
   ];
-  for (const arg of res.args) {
-    for (const secret of secrets) {
-      assert.ok(!arg.includes(secret), `Secret leaked into process arg: ${arg}`);
+  for (const call of res.calls) {
+    for (const arg of call.argv) {
+      for (const secret of secrets) {
+        assert.ok(!arg.includes(secret), `Secret leaked into ${call.tool} arg: ${arg}`);
+      }
     }
   }
 
@@ -959,13 +1078,13 @@ test("action.yml shell step keeps credentials out of argv, clears caller AWS env
   assert.equal(res.smEnv.AWS_SECRET_ACCESS_KEY, "DUMMY_STS_SECRET_ACCESS_KEY");
   assert.equal(res.smEnv.AWS_SESSION_TOKEN, "DUMMY_STS_SESSION_TOKEN");
 
-  const lines = res.output.split(/\r?\n/).filter(Boolean);
+  const lines = res.outputLines;
   const oidcMaskIdx = lines.indexOf("::add-mask::DUMMY_OIDC_JWT_VALUE");
-  const stsEventIdx = lines.indexOf("STUB_EVENT:aws:sts");
+  const stsEventIdx = lines.indexOf("STUB_EVENT:aws:sts:assume-role-with-web-identity");
   const accessKeyMaskIdx = lines.indexOf("::add-mask::ASIAEXAMPLEACCESSKEY");
   const secretKeyMaskIdx = lines.indexOf("::add-mask::DUMMY_STS_SECRET_ACCESS_KEY");
   const sessionTokenMaskIdx = lines.indexOf("::add-mask::DUMMY_STS_SESSION_TOKEN");
-  const smEventIdx = lines.indexOf("STUB_EVENT:aws:secretsmanager");
+  const smEventIdx = lines.indexOf("STUB_EVENT:aws:secretsmanager:get-secret-value");
 
   assert.ok(oidcMaskIdx >= 0 && oidcMaskIdx < stsEventIdx, "Expected OIDC mask before STS call");
   assert.ok(accessKeyMaskIdx >= 0 && accessKeyMaskIdx < smEventIdx, "Expected AccessKeyId mask before Secrets Manager call");

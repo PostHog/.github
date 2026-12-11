@@ -171,9 +171,10 @@ before any credential is requested. Findings to report:
   token) written to disk, `$GITHUB_OUTPUT`, `$GITHUB_ENV`, a log without
   `::add-mask::`, or a process argument where stdin or a pipe is used.
 - An AWS input (`role-arn`, `secret-id`, `aws-region`) passed unquoted or
-  interpolated into a shell command, a dispatch field (`repository`, `workflow`,
-  `inputs`) reaching a GitHub API URL unvalidated or unencoded, or a change that
-  lets invalid inputs reach OIDC or AWS.
+  interpolated into a shell command, `repository` or `workflow` reaching a
+  GitHub API URL without validated, encoded path segments, `inputs` reaching
+  the dispatch request without a validated JSON body, or a change that lets
+  empty AWS inputs or invalid dispatch fields reach OIDC or AWS.
 - Removal of `redirect: "manual"`, the caller `AWS_*` env-clearing list,
   explicit network timeouts, or installation-token revocation in `finally`.
 
