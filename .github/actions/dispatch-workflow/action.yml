@@ -1,9 +1,10 @@
 name: "Dispatch workflow via AWS OIDC"
 description: >-
-  Assumes an AWS IAM role via GitHub OIDC, reads a GitHub App private key from
-  AWS Secrets Manager without modifying runner AWS credentials in GITHUB_ENV,
-  mints a short-lived actions:write installation token, and triggers a
-  workflow_dispatch event on the target repository.
+  Validates inputs, assumes an AWS IAM role via GitHub OIDC, reads a GitHub App
+  private key from AWS Secrets Manager in memory without modifying GITHUB_ENV or
+  GITHUB_OUTPUT, mints an actions:write installation token scoped to the single
+  target repository, triggers workflow_dispatch, and immediately revokes the
+  token.
 
 inputs:
   role-arn:
@@ -38,13 +39,57 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Fetch GitHub App credentials via AWS OIDC
-      id: app_creds
+    - name: Validate inputs
       shell: bash
       env:
         ROLE_ARN: ${{ inputs.role-arn }}
         SECRET_ID: ${{ inputs.secret-id }}
         AWS_REGION: ${{ inputs.aws-region }}
+        OWNER: ${{ inputs.owner }}
+        REPOSITORY: ${{ inputs.repository }}
+        WORKFLOW: ${{ inputs.workflow }}
+        TARGET_REF: ${{ inputs.ref }}
+        DISPATCH_INPUTS: ${{ inputs.inputs }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$ROLE_ARN" ] || [ -z "$SECRET_ID" ] || [ -z "$AWS_REGION" ]; then
+          echo "::error::role-arn, secret-id, and aws-region must be non-empty."
+          exit 1
+        fi
+        if ! [[ "$OWNER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Invalid owner name."
+          exit 1
+        fi
+        if ! [[ "$REPOSITORY" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Invalid repository name."
+          exit 1
+        fi
+        if ! [[ "$WORKFLOW" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Invalid workflow identifier."
+          exit 1
+        fi
+        if [ -z "$TARGET_REF" ] || [[ "$TARGET_REF" =~ [[:space:]] ]]; then
+          echo "::error::Invalid target ref."
+          exit 1
+        fi
+        if ! jq -e 'type == "object" and (to_entries | all(.value | type == "string"))' <<<"$DISPATCH_INPUTS" > /dev/null 2>&1; then
+          echo "::error::The inputs parameter must be a JSON object with string values."
+          exit 1
+        fi
+
+    - name: Fetch credentials via AWS OIDC and dispatch workflow
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ROLE_ARN: ${{ inputs.role-arn }}
+        SECRET_ID: ${{ inputs.secret-id }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        OWNER: ${{ inputs.owner }}
+        REPOSITORY: ${{ inputs.repository }}
+        WORKFLOW: ${{ inputs.workflow }}
+        TARGET_REF: ${{ inputs.ref }}
+        DISPATCH_INPUTS: ${{ inputs.inputs }}
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
       run: |
@@ -63,7 +108,7 @@ runs:
           exit 1
         fi
 
-        # Clear any caller AWS environment variables so this assume-role call
+        # Clear caller AWS environment variables so this assume-role call
         # never inherits or overwrites credentials configured elsewhere in the job.
         creds_json="$(env \
           -u AWS_ACCESS_KEY_ID \
@@ -83,108 +128,14 @@ runs:
         access_key="$(jq -r '.Credentials.AccessKeyId' <<<"$creds_json")"
         secret_key="$(jq -r '.Credentials.SecretAccessKey' <<<"$creds_json")"
         session_token="$(jq -r '.Credentials.SessionToken' <<<"$creds_json")"
-        echo "::add-mask::${access_key}"
-        echo "::add-mask::${secret_key}"
-        echo "::add-mask::${session_token}"
 
-        secret_json="$(AWS_ACCESS_KEY_ID="$access_key" \
-          AWS_SECRET_ACCESS_KEY="$secret_key" \
-          AWS_SESSION_TOKEN="$session_token" \
-          aws secretsmanager get-secret-value \
-            --region "$AWS_REGION" \
-            --secret-id "$SECRET_ID" \
-            --query SecretString \
-            --output text)"
-
-        app_id="$(jq -r '.app_id // ""' <<<"$secret_json" | tr -d '\n\r')"
-        private_key="$(jq -r '.private_key // ""' <<<"$secret_json")"
-        if [ -z "$app_id" ] || [ -z "$private_key" ]; then
-          echo "::error::Secret ${SECRET_ID} must be a JSON object with non-empty app_id and private_key fields."
-          exit 1
-        fi
-
-        echo "::add-mask::${app_id}"
-        # GitHub Actions masks single lines only; mask every line of the PEM block.
-        while IFS= read -r line; do
-          if [ -n "$line" ]; then
-            echo "::add-mask::${line}"
-          fi
-        done <<<"$private_key"
-
-        delim="EOF_$(openssl rand -hex 12)"
-        {
-          printf 'app_id=%s\n' "$app_id"
-          printf 'private_key<<%s\n%s\n%s\n' "$delim" "$private_key" "$delim"
-        } >> "$GITHUB_OUTPUT"
-
-    - name: Mint actions:write installation token
-      id: token
-      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-      with:
-        client-id: ${{ steps.app_creds.outputs.app_id }}
-        private-key: ${{ steps.app_creds.outputs.private_key }}
-        owner: ${{ inputs.owner }}
-        repositories: ${{ inputs.repository }}
-        permission-actions: write
-
-    - name: Trigger workflow_dispatch
-      shell: bash
-      env:
-        GH_TOKEN: ${{ steps.token.outputs.token }}
-        OWNER: ${{ inputs.owner }}
-        REPOSITORY: ${{ inputs.repository }}
-        WORKFLOW: ${{ inputs.workflow }}
-        TARGET_REF: ${{ inputs.ref }}
-        DISPATCH_INPUTS: ${{ inputs.inputs }}
-      run: |
-        set -euo pipefail
-
-        if ! [[ "$OWNER" =~ ^[A-Za-z0-9._-]+$ ]] || ! [[ "$REPOSITORY" =~ ^[A-Za-z0-9._-]+$ ]]; then
-          echo "::error::Invalid owner or repository name."
-          exit 1
-        fi
-        if ! [[ "$WORKFLOW" =~ ^[A-Za-z0-9._-]+$ ]]; then
-          echo "::error::Invalid workflow identifier: ${WORKFLOW}"
-          exit 1
-        fi
-        if [ -z "$TARGET_REF" ] || [[ "$TARGET_REF" =~ [[:space:]] ]]; then
-          echo "::error::Invalid target ref."
-          exit 1
-        fi
-
-        if ! jq -e 'type == "object" and (to_entries | all(.value | type == "string"))' <<<"$DISPATCH_INPUTS" > /dev/null 2>&1; then
-          echo "::error::The inputs parameter must be a JSON object with string values."
-          exit 1
-        fi
-
-        body_file="$(mktemp)"
-        resp_file="$(mktemp)"
-        trap 'rm -f "$body_file" "$resp_file"' EXIT
-
-        jq -n --arg ref "$TARGET_REF" --argjson inputs "$DISPATCH_INPUTS" \
-          '{ref: $ref, inputs: $inputs}' > "$body_file"
-
-        url="https://api.github.com/repos/${OWNER}/${REPOSITORY}/actions/workflows/${WORKFLOW}/dispatches"
-        for attempt in 1 2 3; do
-          status="$(curl --silent --show-error -o "$resp_file" -w '%{http_code}' \
-            -X POST "$url" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            -H "Content-Type: application/json" \
-            --data-binary "@${body_file}")"
-
-          if [ "$status" = "204" ]; then
-            echo "Dispatched ${OWNER}/${REPOSITORY}/${WORKFLOW} on ${TARGET_REF} (HTTP ${status})."
-            exit 0
-          fi
-
-          if [ "$attempt" -lt 3 ] && { [ "$status" = "429" ] || [ "$status" -ge 500 ]; }; then
-            echo "::warning::Dispatch returned HTTP ${status} (attempt ${attempt}/3); retrying..."
-            sleep $((attempt * 5))
-            continue
-          fi
-
-          echo "::error::Dispatch to ${OWNER}/${REPOSITORY}/${WORKFLOW} failed with HTTP ${status}: $(cat "$resp_file")"
-          exit 1
-        done
+        # Pipe the secret JSON directly into Node stdin so the private key never
+        # touches disk, GITHUB_ENV, or GITHUB_OUTPUT.
+        AWS_ACCESS_KEY_ID="$access_key" \
+        AWS_SECRET_ACCESS_KEY="$secret_key" \
+        AWS_SESSION_TOKEN="$session_token" \
+        aws secretsmanager get-secret-value \
+          --region "$AWS_REGION" \
+          --secret-id "$SECRET_ID" \
+          --query SecretString \
+          --output text | node "${ACTION_PATH}/dispatch.mjs"
