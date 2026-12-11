@@ -55,32 +55,31 @@ function validateSegment(value, label, maxLength) {
   }
 }
 
-function validateInputsObject(parsed) {
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("The inputs parameter must be a single JSON object with string values.");
-  }
-  for (const value of Object.values(parsed)) {
-    if (typeof value !== "string") {
-      throw new Error("The inputs parameter must be a single JSON object with string values.");
-    }
-  }
-  return parsed;
-}
+const INVALID_INPUTS_ERROR = "The inputs parameter must be a single JSON object with string values.";
 
-export function parseDispatchRequest({ owner, repository, workflow, inputs = "{}" }) {
+export function parseDispatchRequest({ owner, repository, workflow, inputs }) {
   validateSegment(owner, "owner name", MAX_OWNER_LENGTH);
   validateSegment(repository, "repository name", MAX_REPOSITORY_LENGTH);
   validateSegment(workflow, "workflow identifier", MAX_WORKFLOW_LENGTH);
 
+  if (typeof inputs !== "string") {
+    throw new Error(INVALID_INPUTS_ERROR);
+  }
+
   let parsedInputs;
-  if (typeof inputs === "string") {
-    try {
-      parsedInputs = JSON.parse(inputs);
-    } catch {
-      throw new Error("The inputs parameter must be a single JSON object with string values.");
-    }
-  } else {
-    parsedInputs = inputs;
+  try {
+    parsedInputs = JSON.parse(inputs);
+  } catch {
+    throw new Error(INVALID_INPUTS_ERROR);
+  }
+
+  if (
+    parsedInputs === null ||
+    typeof parsedInputs !== "object" ||
+    Array.isArray(parsedInputs) ||
+    Object.values(parsedInputs).some((value) => typeof value !== "string")
+  ) {
+    throw new Error(INVALID_INPUTS_ERROR);
   }
 
   return {
@@ -88,7 +87,7 @@ export function parseDispatchRequest({ owner, repository, workflow, inputs = "{}
     repository,
     workflow,
     ref: TARGET_REF,
-    inputs: validateInputsObject(parsedInputs),
+    inputs: parsedInputs,
   };
 }
 
@@ -111,23 +110,46 @@ async function readErrorBody(res) {
   }
 }
 
-function formatHttpError(phase, status, body) {
-  const detail = body ? `: ${body}` : "";
-  return `${phase} (HTTP ${status})${detail}`;
-}
-
-function githubRequest(fetchImpl, { method, path, bearer, body, timeoutMs = REQUEST_TIMEOUT_MS }) {
+async function githubRequest(
+  fetchImpl,
+  {
+    phase,
+    method,
+    path,
+    bearer,
+    body,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    isSuccess = (res) => res.ok,
+  },
+) {
   const headers = { ...API_HEADERS, Authorization: `Bearer ${bearer}` };
   const opts = {
     method,
     headers,
+    redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
   };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  return fetchImpl(`${GITHUB_API_BASE}${path}`, opts);
+
+  let res;
+  try {
+    res = await fetchImpl(`${GITHUB_API_BASE}${path}`, opts);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const outcome = err?.name === "TimeoutError" ? "timed out" : "failed";
+    throw new Error(`${phase} ${outcome}: ${detail}`, { cause: err });
+  }
+
+  if (!isSuccess(res)) {
+    const text = await readErrorBody(res);
+    const detail = text ? `: ${text}` : "";
+    throw new Error(`${phase} failed (HTTP ${res.status})${detail}`);
+  }
+
+  return res;
 }
 
 export function createAppJwt(appId, privateKey, nowSeconds = Math.floor(Date.now() / 1000)) {
@@ -152,7 +174,7 @@ export async function dispatchWorkflow({
   owner,
   repository,
   workflow,
-  inputs = "{}",
+  inputs,
   fetchImpl = fetch,
 }) {
   const request = parseDispatchRequest({ owner, repository, workflow, inputs });
@@ -174,20 +196,11 @@ export async function dispatchWorkflow({
   maskValue(jwt);
 
   const instRes = await githubRequest(fetchImpl, {
+    phase: `Resolve GitHub App installation for ${request.owner}/${request.repository}`,
     method: "GET",
     path: `/repos/${encodedOwner}/${encodedRepository}/installation`,
     bearer: jwt,
   });
-  if (!instRes.ok) {
-    const body = await readErrorBody(instRes);
-    throw new Error(
-      formatHttpError(
-        `Failed to resolve GitHub App installation for ${request.owner}/${request.repository}`,
-        instRes.status,
-        body,
-      ),
-    );
-  }
   const instData = await instRes.json();
   const installationId = instData?.id;
   if (typeof installationId !== "number" || !Number.isSafeInteger(installationId) || installationId <= 0) {
@@ -195,6 +208,7 @@ export async function dispatchWorkflow({
   }
 
   const tokenRes = await githubRequest(fetchImpl, {
+    phase: `Mint installation token for ${request.owner}/${request.repository}`,
     method: "POST",
     path: `/app/installations/${encodeURIComponent(String(installationId))}/access_tokens`,
     bearer: jwt,
@@ -203,16 +217,6 @@ export async function dispatchWorkflow({
       permissions: { actions: "write" },
     },
   });
-  if (!tokenRes.ok) {
-    const body = await readErrorBody(tokenRes);
-    throw new Error(
-      formatHttpError(
-        `Failed to mint installation token for ${request.owner}/${request.repository}`,
-        tokenRes.status,
-        body,
-      ),
-    );
-  }
   const tokenData = await tokenRes.json();
   const token = tokenData?.token;
   if (typeof token !== "string" || token.trim().length === 0) {
@@ -222,60 +226,45 @@ export async function dispatchWorkflow({
 
   try {
     const res = await githubRequest(fetchImpl, {
+      phase: `Dispatch to ${request.owner}/${request.repository}/${request.workflow}`,
       method: "POST",
       path: dispatchPath,
       bearer: token,
       body: dispatchPayload,
+      isSuccess: (response) => response.status === 204,
     });
-
-    if (res.status !== 204) {
-      const body = await readErrorBody(res);
-      throw new Error(
-        formatHttpError(
-          `Dispatch to ${request.owner}/${request.repository}/${request.workflow} failed`,
-          res.status,
-          body,
-        ),
-      );
-    }
 
     return { status: res.status };
   } finally {
     try {
-      const revokeRes = await githubRequest(fetchImpl, {
+      await githubRequest(fetchImpl, {
+        phase: "Revoke installation token",
         method: "DELETE",
         path: "/installation/token",
         bearer: token,
         timeoutMs: REVOKE_TIMEOUT_MS,
       });
-      if (!revokeRes.ok) {
-        const body = await readErrorBody(revokeRes);
-        warn(formatHttpError("Failed to revoke installation token", revokeRes.status, body));
-      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      warn(`Failed to revoke installation token: ${detail}`);
+      warn(detail);
     }
   }
 }
 
-async function main(argv = process.argv.slice(2), env = process.env) {
-  const request = parseDispatchRequest({
-    owner: env.GITHUB_REPOSITORY_OWNER ?? "",
-    repository: env.REPOSITORY ?? "",
-    workflow: env.WORKFLOW ?? "",
-    inputs: env.DISPATCH_INPUTS ?? "{}",
-  });
+async function main() {
+  const rawRequest = {
+    owner: process.env.GITHUB_REPOSITORY_OWNER ?? "",
+    repository: process.env.REPOSITORY ?? "",
+    workflow: process.env.WORKFLOW ?? "",
+    inputs: process.env.DISPATCH_INPUTS ?? "{}",
+  };
 
-  if (argv.includes("--validate")) {
+  if (process.argv.slice(2).includes("--validate")) {
+    parseDispatchRequest(rawRequest);
     return;
   }
 
   const secretRaw = fs.readFileSync(0, "utf8");
-  if (secretRaw.trim().length === 0) {
-    throw new Error("Secrets Manager returned an empty secret value.");
-  }
-
   let secret;
   try {
     secret = JSON.parse(secretRaw);
@@ -286,13 +275,10 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   const result = await dispatchWorkflow({
     appId: secret?.app_id,
     privateKey: secret?.private_key,
-    owner: request.owner,
-    repository: request.repository,
-    workflow: request.workflow,
-    inputs: request.inputs,
+    ...rawRequest,
   });
   console.log(
-    `Dispatched ${request.owner}/${request.repository}/${request.workflow} on ${request.ref} (HTTP ${result.status}).`,
+    `Dispatched ${rawRequest.owner}/${rawRequest.repository}/${rawRequest.workflow} on ${TARGET_REF} (HTTP ${result.status}).`,
   );
 }
 
