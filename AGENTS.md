@@ -30,6 +30,12 @@ Run the release approval guard tests with:
 node --test .github/actions/release-approval-guard/guard.test.mjs
 ```
 
+Run the dispatch workflow action tests with:
+
+```bash
+node --test .github/actions/dispatch-workflow/dispatch.test.mjs
+```
+
 The SDK benchmark reporting action has its own locked Python environment; run its checks from the action directory:
 
 ```bash

@@ -1,0 +1,144 @@
+name: "Dispatch workflow via AWS OIDC"
+description: >-
+  Validates inputs, assumes an AWS IAM role via GitHub OIDC, reads a GitHub App
+  private key from AWS Secrets Manager in memory without modifying GITHUB_ENV or
+  GITHUB_OUTPUT, mints an actions:write installation token scoped to the single
+  target repository, triggers workflow_dispatch on main, and revokes the token.
+
+inputs:
+  role-arn:
+    description: "AWS IAM role ARN trusted via GitHub OIDC to read the secret."
+    required: true
+  secret-id:
+    description: "AWS Secrets Manager secret ID or ARN containing JSON {app_id, private_key}."
+    required: true
+  aws-region:
+    description: "AWS region for STS and Secrets Manager."
+    required: false
+    default: "us-east-1"
+  repository:
+    description: "Target GitHub repository name (without owner) in the calling organization."
+    required: true
+  workflow:
+    description: "Target workflow file name (e.g. deploy.yml) or numeric workflow ID."
+    required: true
+  inputs:
+    description: "JSON object of workflow_dispatch inputs (string values)."
+    required: false
+    default: "{}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate inputs, fetch credentials via AWS OIDC, and dispatch workflow
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+        ROLE_ARN: ${{ inputs.role-arn }}
+        SECRET_ID: ${{ inputs.secret-id }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        REPOSITORY: ${{ inputs.repository }}
+        WORKFLOW: ${{ inputs.workflow }}
+        DISPATCH_INPUTS: ${{ inputs.inputs }}
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$ROLE_ARN" ] || [ -z "$SECRET_ID" ] || [ -z "$AWS_REGION" ]; then
+          echo "::error::role-arn, secret-id, and aws-region must be non-empty."
+          exit 1
+        fi
+
+        node "${ACTION_PATH}/dispatch.mjs" --validate
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::Missing GitHub OIDC request environment. Add 'permissions: id-token: write' to the calling job."
+          exit 1
+        fi
+
+        oidc_response="$(printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" | \
+          curl --fail --silent --show-error \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --config - \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")"
+
+        if ! oidc_token="$(printf '%s' "$oidc_response" | jq -er '.value | select(type == "string" and length > 0)' 2>/dev/null)"; then
+          echo "::error::Failed to obtain GitHub OIDC token for audience sts.amazonaws.com."
+          exit 1
+        fi
+        printf '::add-mask::%s\n' "$oidc_token"
+        unset oidc_response
+
+        aws_clear_env=(
+          -u AWS_PROFILE
+          -u AWS_DEFAULT_PROFILE
+          -u AWS_ENDPOINT_URL
+          -u AWS_ENDPOINT_URL_STS
+          -u AWS_ENDPOINT_URL_SECRETS_MANAGER
+          -u AWS_CONFIG_FILE
+          -u AWS_SHARED_CREDENTIALS_FILE
+          -u AWS_WEB_IDENTITY_TOKEN_FILE
+          -u AWS_ROLE_ARN
+          -u AWS_CA_BUNDLE
+        )
+
+        # Clear caller AWS environment variables so this assume-role call
+        # never inherits or overwrites credentials configured elsewhere in the job.
+        creds_json="$(env \
+          "${aws_clear_env[@]}" \
+          -u AWS_ACCESS_KEY_ID \
+          -u AWS_SECRET_ACCESS_KEY \
+          -u AWS_SESSION_TOKEN \
+          aws sts assume-role-with-web-identity \
+            --cli-connect-timeout 10 \
+            --cli-read-timeout 30 \
+            --region "$AWS_REGION" \
+            --role-arn "$ROLE_ARN" \
+            --role-session-name "gh-dispatch-${RUN_ID}-${RUN_ATTEMPT}" \
+            --web-identity-token file://<(printf '%s' "$oidc_token") \
+            --duration-seconds 900 \
+            --output json)"
+
+        if ! access_key="$(printf '%s' "$creds_json" | jq -er '.Credentials.AccessKeyId | select(type == "string" and length > 0)' 2>/dev/null)"; then
+          echo "::error::STS response missing Credentials.AccessKeyId."
+          exit 1
+        fi
+        printf '::add-mask::%s\n' "$access_key"
+
+        if ! secret_key="$(printf '%s' "$creds_json" | jq -er '.Credentials.SecretAccessKey | select(type == "string" and length > 0)' 2>/dev/null)"; then
+          echo "::error::STS response missing Credentials.SecretAccessKey."
+          exit 1
+        fi
+        printf '::add-mask::%s\n' "$secret_key"
+
+        if ! session_token="$(printf '%s' "$creds_json" | jq -er '.Credentials.SessionToken | select(type == "string" and length > 0)' 2>/dev/null)"; then
+          echo "::error::STS response missing Credentials.SessionToken."
+          exit 1
+        fi
+        printf '::add-mask::%s\n' "$session_token"
+        unset creds_json
+
+        secret_response="$(
+          AWS_ACCESS_KEY_ID="$access_key" \
+          AWS_SECRET_ACCESS_KEY="$secret_key" \
+          AWS_SESSION_TOKEN="$session_token" \
+          env "${aws_clear_env[@]}" \
+          aws secretsmanager get-secret-value \
+            --cli-connect-timeout 10 \
+            --cli-read-timeout 30 \
+            --region "$AWS_REGION" \
+            --secret-id "$SECRET_ID" \
+            --output json)"
+
+        if ! secret_json="$(printf '%s' "$secret_response" | jq -er '.SecretString | select(type == "string" and test("\\S"))' 2>/dev/null)"; then
+          echo "::error::Secrets Manager response did not contain a non-empty SecretString."
+          exit 1
+        fi
+        unset secret_response
+
+        # Pipe the secret JSON directly into Node stdin so the private key never
+        # touches disk, GITHUB_ENV, or GITHUB_OUTPUT.
+        printf '%s' "$secret_json" | node "${ACTION_PATH}/dispatch.mjs"
