@@ -59,6 +59,25 @@ export async function pushedPrs(api, repo, before, after) {
     return Promise.all([...numbers].sort((a, b) => a - b).map((n) => api.get(`/repos/${repo}/pulls/${n}`)));
 }
 
+export async function assertReleaseBase(api, repo, base, before) {
+    if (!before || /^0+$/.test(before)) {
+        throw new GuardError(`The push has no previous commit (before=${before}), so the base ${JSON.stringify(base)} cannot be checked against it.`);
+    }
+    const pulls = await api.get(`/repos/${repo}/commits/${base}/pulls`);
+    const merged = pulls.find((pr) => pr.merged_at);
+    if (merged) {
+        throw new GuardError(
+            `The base ${JSON.stringify(base)} belongs to merged PR #${merged.number}, so it is not a release commit.`,
+        );
+    }
+    const { status } = await api.get(`/repos/${repo}/compare/${base}...${before}`);
+    if (status !== 'ahead' && status !== 'identical') {
+        throw new GuardError(
+            `The base ${JSON.stringify(base)} is not at or before the push's before (${before}), so the range would skip PRs in the push.`,
+        );
+    }
+}
+
 export function blockedApprovers(prs) {
     const blocked = new Map();
     const block = (login, reason) => {
@@ -133,14 +152,40 @@ export async function checkReleaseApproval({ api, repo, runId, environment, befo
     return { approvers, pullRequests, blocked, violations };
 }
 
+// A base widens the range from the triggering push to everything since the last release, so PRs from a
+// cancelled or failed release run are still checked when their changesets ship with the next one.
+export function releaseRange({ before, after }, base = '', requireBase = false) {
+    base = base.trim();
+    if (!base) {
+        if (requireBase) throw new GuardError('The base input is empty, but require-base is set.');
+        return { before, after };
+    }
+    if (!/^[0-9a-f]{40}$/i.test(base)) {
+        throw new GuardError(`The base input ${JSON.stringify(base)} is not a full 40-character commit SHA.`);
+    }
+    return { before: base, after };
+}
+
 function pushContext(env) {
-    const { before, after } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
-    return { api: createApi({ token: env.GH_TOKEN, apiUrl: env.GITHUB_API_URL }), repo: env.GITHUB_REPOSITORY, before, after };
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+    const requireBase = env.REQUIRE_BASE?.trim().toLowerCase() === 'true';
+    const base = env.BASE?.trim() ?? '';
+    const { before, after } = releaseRange(event, base, requireBase);
+    console.log(`Checking the PRs in ${before}...${after} (${base ? 'since base' : 'push range'})`);
+    return {
+        api: createApi({ token: env.GH_TOKEN, apiUrl: env.GITHUB_API_URL }),
+        repo: env.GITHUB_REPOSITORY,
+        before,
+        after,
+        base,
+        eventBefore: event.before,
+    };
 }
 
 async function runReport(env) {
     try {
-        const { api, repo, before, after } = pushContext(env);
+        const { api, repo, before, after, base, eventBefore } = pushContext(env);
+        if (base) await assertReleaseBase(api, repo, base, eventBefore);
         const prs = await pushedPrs(api, repo, before, after);
         const outputs = guardOutputs(prs, blockedApprovers(prs));
         writeOutputs(env.GITHUB_OUTPUT, outputs);
@@ -155,7 +200,8 @@ async function runReport(env) {
 async function runEnforce(env) {
     const environment = env.ENVIRONMENT?.trim();
     if (!environment) throw new GuardError('The environment input is required.');
-    const { api, repo, before, after } = pushContext(env);
+    const { api, repo, before, after, base, eventBefore } = pushContext(env);
+    if (base) await assertReleaseBase(api, repo, base, eventBefore);
 
     const result = await checkReleaseApproval({ api, repo, runId: env.GITHUB_RUN_ID, environment, before, after });
     writeOutputs(env.GITHUB_OUTPUT, guardOutputs(result.pullRequests, result.blocked, result.violations));
