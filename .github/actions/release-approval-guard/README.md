@@ -83,7 +83,7 @@ In posthog-js, the last release commit is the last `[version bump]` commit from 
       echo "sha=$base" >> "$GITHUB_OUTPUT"
 ```
 
-Expose `steps.release-base.outputs.sha` as a job output, then set `base` from it on the guard step, and the same `base` input on `notify-approval-needed.yml`. That workflow forwards it to its report step only from a commit whose guard pin has the `base` input. Older pins ignore it. The compare API lists at most 250 commits. A longer range fails the guard rather than skipping commits.
+Expose `steps.release-base.outputs.sha` as a job output, then set `base` from it on the guard step, and the same `base` and `require_base` inputs on `notify-approval-needed.yml`, which forwards them to its report step. The compare API lists at most 250 commits. A longer range fails the guard rather than skipping commits.
 
 A commit without a merged PR fails every later release while `base` is set, because the range only moves when a release commit lands and the failing guard stops that. To release past a commit that has no merged PR, pass that commit itself as `base` for one release. That run checks every PR after it, but not the PRs between the last release and that commit. The approver must confirm by hand that they didn't author or queue any of those. Use the compare view `https://github.com/<owner>/<repo>/compare/<last-release-sha>...<that-commit>` to list them.
 
