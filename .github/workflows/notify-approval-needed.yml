@@ -143,11 +143,32 @@ jobs:
           LATEST_TAG: ${{ steps.get-info.outputs.latest_tag }}
           DEFAULT_BRANCH: ${{ steps.get-info.outputs.default_branch }}
           BLOCKED_MRKDWN: ${{ steps.guard.outputs.blocked_mrkdwn }}
+          BLOCKED_LOGINS: ${{ steps.guard.outputs.blocked_logins }}
           PRS_MRKDWN: ${{ steps.guard.outputs.prs_mrkdwn }}
         run: |
           set -euo pipefail
 
+          # Slack rejects a section text over 3000 characters, and with it the whole message. A long list drops the
+          # reasons, then cuts whole entries, so no link is split.
           payload=$(jq -nc '
+            def blocked_text:
+              "⛔ *Cannot approve this release:* " as $prefix
+              | ($prefix + $ENV.BLOCKED_MRKDWN) as $full
+              | if ($full | length) <= 2900 then $full
+                else
+                  ($ENV.BLOCKED_LOGINS | split(",") | map(select(. != ""))) as $logins
+                  | reduce $logins[] as $login ({text: $prefix, n: 0, done: false};
+                      if .done then .
+                      else
+                        ((if .n == 0 then "" else ", " end) + "<https://github.com/\($login)|\($login)>") as $entry
+                        | if ((.text + $entry) | length) > 2700 then .done = true
+                          else .text += $entry | .n += 1
+                          end
+                      end)
+                  | if .n == ($logins | length) then .text
+                    else .text + " …and \(($logins | length) - .n) more (<https://github.com/\($ENV.REPOSITORY)/actions/runs/\($ENV.RUN_ID)|see the run log>)"
+                    end
+                end;
             {
               channel: $ENV.CHANNEL,
               text: "🚀 Release Approval Needed for \($ENV.REPOSITORY)",
@@ -172,7 +193,7 @@ jobs:
                 + (if $ENV.BLOCKED_MRKDWN != "" then [
                   {
                     type: "section",
-                    text: {type: "mrkdwn", text: "⛔ *Cannot approve this release:* \($ENV.BLOCKED_MRKDWN)"}
+                    text: {type: "mrkdwn", text: blocked_text}
                   },
                   {
                     type: "context",
