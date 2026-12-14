@@ -25,10 +25,15 @@ on:
         type: string
         default: "creatordate"
       base:
-        description: "Full 40-character commit SHA the release approval guard compares from instead of the push's before. Pass the same value as the release's enforce step. Ignored unless this workflow's guard pin has a base input."
+        description: "Full 40-character commit SHA the release approval guard compares from instead of the push's before. Pass the same value as the release's enforce step."
         required: false
         type: string
         default: ""
+      require_base:
+        description: "Set to true so an empty base leaves the cannot-approve list out instead of falling back to the push range. Pass the same value as the release's enforce step."
+        required: false
+        type: boolean
+        default: false
     secrets:
       slack_bot_token:
         required: true
@@ -40,7 +45,7 @@ on:
         value: ${{ jobs.notify.outputs.slack_ts }}
 
 # When the caller grants `contents: read` and `pull-requests: read` to this job, the message also names who
-# cannot approve (authors and enqueuers of the PRs in the push) and lists the PRs. Without them it still sends.
+# cannot approve (authors and enqueuers of the PRs in the release) and lists the PRs. Without them it still sends.
 jobs:
   notify:
     runs-on: ubuntu-latest
@@ -120,10 +125,11 @@ jobs:
         id: guard
         if: github.event_name == 'push'
         continue-on-error: true
-        uses: PostHog/.github/.github/actions/release-approval-guard@f0431489d137b9e7474fc428cf176e4c668cc4a2 # main
+        uses: PostHog/.github/.github/actions/release-approval-guard@d3a2d8d4ebd3e4a7aeb4072408b21d914321b7f1 # main
         with:
           mode: report
           base: ${{ inputs.base }}
+          require-base: ${{ inputs.require_base }}
           github-token: ${{ github.token }}
 
       - name: Build Slack payload
@@ -137,11 +143,32 @@ jobs:
           LATEST_TAG: ${{ steps.get-info.outputs.latest_tag }}
           DEFAULT_BRANCH: ${{ steps.get-info.outputs.default_branch }}
           BLOCKED_MRKDWN: ${{ steps.guard.outputs.blocked_mrkdwn }}
+          BLOCKED_LOGINS: ${{ steps.guard.outputs.blocked_logins }}
           PRS_MRKDWN: ${{ steps.guard.outputs.prs_mrkdwn }}
         run: |
           set -euo pipefail
 
+          # Slack rejects a section text over 3000 characters, and with it the whole message. A long list drops the
+          # reasons, then cuts whole entries, so no link is split.
           payload=$(jq -nc '
+            def blocked_text:
+              "⛔ *Cannot approve this release:* " as $prefix
+              | ($prefix + $ENV.BLOCKED_MRKDWN) as $full
+              | if ($full | length) <= 2900 then $full
+                else
+                  ($ENV.BLOCKED_LOGINS | split(",") | map(select(. != ""))) as $logins
+                  | reduce $logins[] as $login ({text: $prefix, n: 0, done: false};
+                      if .done then .
+                      else
+                        ((if .n == 0 then "" else ", " end) + "<https://github.com/\($login)|\($login)>") as $entry
+                        | if ((.text + $entry) | length) > 2700 then .done = true
+                          else .text += $entry | .n += 1
+                          end
+                      end)
+                  | if .n == ($logins | length) then .text
+                    else .text + " …and \(($logins | length) - .n) more (<https://github.com/\($ENV.REPOSITORY)/actions/runs/\($ENV.RUN_ID)|see the run log>)"
+                    end
+                end;
             {
               channel: $ENV.CHANNEL,
               text: "🚀 Release Approval Needed for \($ENV.REPOSITORY)",
@@ -166,11 +193,11 @@ jobs:
                 + (if $ENV.BLOCKED_MRKDWN != "" then [
                   {
                     type: "section",
-                    text: {type: "mrkdwn", text: "⛔ *Cannot approve this release:* \($ENV.BLOCKED_MRKDWN)"}
+                    text: {type: "mrkdwn", text: blocked_text}
                   },
                   {
                     type: "context",
-                    elements: [{type: "mrkdwn", text: "Authors of the PRs in this push, and whoever queued them, are excluded. The release fails if one of them approves."}]
+                    elements: [{type: "mrkdwn", text: "Authors of the PRs in this release, and whoever queued them, are excluded. The release fails if one of them approves."}]
                   }
                 ] else [] end)
                 + [
