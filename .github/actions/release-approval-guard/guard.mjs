@@ -21,7 +21,7 @@ export function createApi({ token, apiUrl = 'https://api.github.com', fetchImpl 
                     await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
                     continue;
                 }
-                throw new GuardError(`GitHub API ${res.status} for ${path}: ${await res.text()}`);
+                throw Object.assign(new GuardError(`GitHub API ${res.status} for ${path}: ${await res.text()}`), { status: res.status });
             }
         },
     };
@@ -43,20 +43,33 @@ export async function pushedPrs(api, repo, before, after) {
     if (compare.commits.length === 0 || compare.commits.length < compare.total_commits) {
         throw new GuardError(`Cannot list all ${compare.total_commits} commits between ${before} and ${after}.`);
     }
-    const numbers = new Set();
-    const mergedPerCommit = await Promise.all(
-        compare.commits.map(async (commit) => ({
-            sha: commit.sha,
-            merged: (await api.get(`/repos/${repo}/commits/${commit.sha}/pulls`)).filter((pr) => pr.merged_at),
-        })),
+    const fetched = new Map();
+    const numbersPerCommit = await Promise.all(
+        compare.commits.map(async (commit) => {
+            const merged = (await api.get(`/repos/${repo}/commits/${commit.sha}/pulls`)).filter((pr) => pr.merged_at);
+            if (merged.length > 0) return merged.map((pr) => pr.number);
+            const pr = await prMergedAs(api, repo, commit);
+            if (!pr) throw new GuardError(`Commit ${commit.sha} in the push does not belong to a merged PR.`);
+            fetched.set(pr.number, pr);
+            return [pr.number];
+        }),
     );
-    for (const { sha, merged } of mergedPerCommit) {
-        if (merged.length === 0) {
-            throw new GuardError(`Commit ${sha} in the push does not belong to a merged PR.`);
-        }
-        for (const pr of merged) numbers.add(pr.number);
-    }
-    return Promise.all([...numbers].sort((a, b) => a - b).map((n) => api.get(`/repos/${repo}/pulls/${n}`)));
+    const numbers = [...new Set(numbersPerCommit.flat())].sort((a, b) => a - b);
+    return Promise.all(numbers.map((n) => fetched.get(n) ?? api.get(`/repos/${repo}/pulls/${n}`)));
+}
+
+// GitHub's merge queue leaves the merge commit of a stacked PR with no commit-to-PR link,
+// so fall back to the "(#N)" in its subject. Matching merge_commit_sha stops a subject
+// from naming some other PR to dodge the check.
+async function prMergedAs(api, repo, commit) {
+    const subject = commit.commit?.message?.split('\n')[0].trim() ?? '';
+    const match = subject.match(/\(#(\d+)\)$/);
+    if (!match) return null;
+    const pr = await api.get(`/repos/${repo}/pulls/${match[1]}`).catch((e) => {
+        if (e.status === 404) return null;
+        throw e;
+    });
+    return pr?.merged_at && pr.merge_commit_sha === commit.sha ? pr : null;
 }
 
 export function blockedApprovers(prs) {

@@ -120,6 +120,98 @@ test('fails closed when a commit in the push is not from a merged PR', async () 
     await assert.rejects(check(routes), /c1 in the push does not belong to a merged PR/);
 });
 
+function withUnlinkedCommit(routes, { sha, subject, number, mergeCommitSha = sha, mergedAt = '2026-12-09T19:52:39Z' }) {
+    const compare = routes[`/repos/${repo}/compare/${before}...${after}`];
+    compare.commits.push({ sha, commit: { message: `${subject}\n\n* body` } });
+    compare.total_commits++;
+    routes[`/repos/${repo}/commits/${sha}/pulls`] = [];
+    if (number) {
+        routes[`/repos/${repo}/pulls/${number}`] = {
+            number,
+            html_url: `https://github.com/${repo}/pull/${number}`,
+            title: `PR ${number}`,
+            user: { login: 'stack-author' },
+            merged_by: { login: 'stack-queuer' },
+            merged_at: mergedAt,
+            merge_commit_sha: mergeCommitSha,
+        };
+    }
+    return routes;
+}
+
+const f06586f = 'f06586f7ee396e00e70a78f69096ec5bd1641372';
+
+test('finds a stacked PR from its merge commit subject when GitHub has no commit link', async () => {
+    const routes = withUnlinkedCommit(push([approval('stack-author')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'fix(replay): load a canvas image only after its command decodes (#6132)',
+        number: 6132,
+    });
+    const result = await check(routes);
+    assert.deepEqual(result.pullRequests.map((p) => p.number), [1, 6132]);
+    assert.deepEqual(result.violations, [{ login: 'stack-author', reasons: ['author of #6132'] }]);
+    assert.deepEqual(
+        result.blocked.map((b) => b.login),
+        ['alice', 'stack-author', 'stack-queuer'],
+    );
+});
+
+test('fails closed when the subject names a PR merged as a different commit', async () => {
+    const routes = withUnlinkedCommit(push([approval('bob')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'chore: sneak in (#6132)',
+        number: 6132,
+        mergeCommitSha: 'e'.repeat(40),
+    });
+    await assert.rejects(check(routes), new RegExp(`${f06586f} in the push does not belong to a merged PR`));
+});
+
+test('fails closed when an unlinked commit names no PR', async () => {
+    const routes = withUnlinkedCommit(push([approval('bob')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'chore: direct push',
+    });
+    await assert.rejects(check(routes), new RegExp(`${f06586f} in the push does not belong to a merged PR`));
+});
+
+test('fails closed when the subject names a PR that is not merged', async () => {
+    const routes = withUnlinkedCommit(push([approval('bob')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'fix: something (#6132)',
+        number: 6132,
+        mergedAt: null,
+    });
+    await assert.rejects(check(routes), new RegExp(`${f06586f} in the push does not belong to a merged PR`));
+});
+
+test('fails closed when the subject names a number with no PR', async () => {
+    const routes = withUnlinkedCommit(push([approval('bob')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'chore: x (#999)',
+    });
+    await assert.rejects(check(routes), new RegExp(`${f06586f} in the push does not belong to a merged PR`));
+});
+
+test('uses the subject when the commit links only to an unmerged PR', async () => {
+    const routes = withUnlinkedCommit(push([approval('bob')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'fix(replay): load a canvas image only after its command decodes (#6132)',
+        number: 6132,
+    });
+    routes[`/repos/${repo}/commits/${f06586f}/pulls`] = [{ number: 6131, merged_at: null }];
+    const result = await check(routes);
+    assert.deepEqual(result.pullRequests.map((p) => p.number), [1, 6132]);
+});
+
+test('fails closed when "(#N)" is not at the end of the subject', async () => {
+    const routes = withUnlinkedCommit(push([approval('bob')], [['c1', 1, 'alice', 'alice']]), {
+        sha: f06586f,
+        subject: 'fix: follow-up to (#6132) cleanup',
+        number: 6132,
+    });
+    await assert.rejects(check(routes), new RegExp(`${f06586f} in the push does not belong to a merged PR`));
+});
+
 test('fails closed when the comparison does not list every commit', async () => {
     const routes = push([approval('bob')], [['c1', 1, 'alice', 'alice']]);
     routes[`/repos/${repo}/compare/${before}...${after}`].total_commits = 300;
