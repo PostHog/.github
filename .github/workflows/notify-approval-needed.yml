@@ -45,7 +45,7 @@ on:
         value: ${{ jobs.notify.outputs.slack_ts }}
 
 # When the caller grants `contents: read` and `pull-requests: read` to this job, the message also names who
-# cannot approve (authors and enqueuers of the PRs in the push) and lists the PRs. Without them it still sends.
+# cannot approve (authors and enqueuers of the PRs in the release) and lists the PRs. Without them it still sends.
 jobs:
   notify:
     runs-on: ubuntu-latest
@@ -176,7 +176,7 @@ jobs:
                   },
                   {
                     type: "context",
-                    elements: [{type: "mrkdwn", text: "Authors of the PRs in this push, and whoever queued them, are excluded. The release fails if one of them approves."}]
+                    elements: [{type: "mrkdwn", text: "Authors of the PRs in this release, and whoever queued them, are excluded. The release fails if one of them approves."}]
                   }
                 ] else [] end)
                 + [
