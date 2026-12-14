@@ -151,6 +151,33 @@ environment approver authored or queued a PR in the push. Findings to report:
   add a link or a mention. `notify-approval-needed.yml` posts that text next to
   the approval button.
 
+## Dispatch workflow
+
+**The bug class:** a caller or PR input widens the token scope, escapes the
+target repository or branch boundary, injects into a shell command or GitHub
+API URL, or leaks a credential. `dispatch-workflow` holds the calling job's
+GitHub OIDC token, temporary AWS STS credentials, a GitHub App private key from
+AWS Secrets Manager, the signed App JWT, and a short-lived installation token
+scoped to `actions: write` on one target repository in the calling organization;
+the dispatch body fixes the ref to `main` (the token itself carries no branch
+limit). The AWS inputs (`role-arn`, `secret-id`, `aws-region`) are checked
+non-empty and passed as quoted arguments, and the dispatch fields (`repository`,
+`workflow`, `inputs`, plus `GITHUB_REPOSITORY_OWNER`) are validated in Node
+before any credential is requested. Findings to report:
+
+- A wider `repositories` list or `permissions` map on the minted installation
+  token, or reintroducing caller-controlled `owner` or `ref` inputs.
+- Any credential (OIDC token, STS fields, private key, App JWT or installation
+  token) written to disk, `$GITHUB_OUTPUT`, `$GITHUB_ENV`, a log without
+  `::add-mask::`, or a process argument where stdin or a pipe is used.
+- An AWS input (`role-arn`, `secret-id`, `aws-region`) passed unquoted or
+  interpolated into a shell command, `repository` or `workflow` reaching a
+  GitHub API URL without validated, encoded path segments, `inputs` reaching
+  the dispatch request without a validated JSON body, or a change that lets
+  empty AWS inputs or invalid dispatch fields reach OIDC or AWS.
+- Removal of `redirect: "manual"`, the caller `AWS_*` env-clearing list,
+  explicit network timeouts, or installation-token revocation in `finally`.
+
 ## Calibration — what is NOT a finding
 
 - Text in `profile/`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `README.md` and the
