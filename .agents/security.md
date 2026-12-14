@@ -70,11 +70,11 @@ Findings to report:
 **The bug class:** a job gets a wider token or a secret that it does not need,
 or a token reaches code that a PR author controls.
 
-| Workflow: job                                     | Token or secret                                        | Caller code in the job      |
-| ------------------------------------------------- | ------------------------------------------------------ | --------------------------- |
-| `flags-project-board.yml`: `add-to-project-board` | project-board app token                                | none                        |
-| `notify-approval-needed.yml`: `notify`            | Slack bot token, PostHog project key, job token (read) | caller checkout, `git` only |
-| `sdk-benchmark-report.yml`: `report`              | `pull-requests: write`, `actions: read`                | none, artifacts only        |
+| Workflow: job                                     | Token or secret                                                 | Caller code in the job      |
+| ------------------------------------------------- | --------------------------------------------------------------- | --------------------------- |
+| `flags-project-board.yml`: `add-to-project-board` | project-board app token                                         | none                        |
+| `notify-approval-needed.yml`: `notify`            | Slack bot token, PostHog project key, job token (caller scopes) | caller checkout, `git` only |
+| `sdk-benchmark-report.yml`: `report`              | `pull-requests: write`, `actions: read`                         | none, artifacts only        |
 
 Findings to report:
 

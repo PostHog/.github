@@ -74,6 +74,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Only the ls-remote lookup needs the token, so it leaves the environment that every
+          # other command in this step inherits.
+          job_token="$GITHUB_TOKEN"
+          unset GITHUB_TOKEN
+
           if [ "$CHECKOUT_REPOSITORY" = "true" ]; then
             # Fetch all tags
             git fetch --tags --force
@@ -97,7 +102,7 @@ jobs:
 
             # A private repository refuses an anonymous ls-remote with exit code 128. The header
             # goes through git's environment config so that the token stays off the command line.
-            auth_header=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+            auth_header=$(printf 'x-access-token:%s' "$job_token" | base64 | tr -d '\n')
             echo "::add-mask::$auth_header"
             export GIT_CONFIG_COUNT=1
             export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
@@ -222,7 +227,7 @@ jobs:
                       {
                         type: "button",
                         text: {type: "plain_text", text: "View Diff on GitHub", emoji: true},
-                        url: "https://github.com/\($ENV.REPOSITORY)/compare/\($ENV.LATEST_TAG)...\($ENV.DEFAULT_BRANCH)"
+                        url: "https://github.com/\($ENV.REPOSITORY)/compare/\($ENV.LATEST_TAG | @uri | gsub("%2F"; "/"))...\($ENV.DEFAULT_BRANCH | @uri | gsub("%2F"; "/"))"
                       },
                       {
                         type: "button",
